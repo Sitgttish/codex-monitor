@@ -1226,25 +1226,45 @@ class BundleTests(unittest.TestCase):
 
 
 class ReauditGuardTests(unittest.TestCase):
-    def _run_hook(self, payload, *, python_bin=None):
+    def setUp(self):
+        self._state_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._state_tmp.cleanup)
+
+    def _run_hook(self, payload, *, python_bin=None, state_dir=None):
         exe = str(python_bin or sys.executable)
+        env = os.environ | {"CODEX_MONITOR_HOOK_STATE_DIR": str(state_dir or self._state_tmp.name)}
         proc = subprocess.run(
             [exe, str(ROOT / "bin/reaudit_stop_hook.py")],
             input=json.dumps(payload),
             capture_output=True,
             text=True,
             timeout=5,
+            env=env,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stderr, "")
         return json.loads(proc.stdout)
 
-    def _write_transcript(self, rows):
+    def _write_transcript(self, rows, *, full_rows=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        path = Path(tmp.name) / "transcript.jsonl"
+        logs_dir = Path(tmp.name) / ".system_generated" / "logs"
+        path = logs_dir / "transcript.jsonl"
         write_lines(path, rows)
+        if full_rows is not None:
+            write_lines(logs_dir / "transcript_full.jsonl", full_rows)
         return path
+
+    @staticmethod
+    def _done(step_index, content="OK", **extra):
+        row = {"step_index": step_index, "type": "GENERIC", "status": "DONE", "content": content}
+        row.update(extra)
+        return row
+
+    @staticmethod
+    def _completed_result_content(dispatch_id="d1", thread_id=THREAD):
+        header = json.dumps({"dispatch_id": dispatch_id, "status": "completed", "thread_id": thread_id})
+        return f"Created At: 2026-12-05T08:00:00-05:00\n{header}\n\nAudit findings..."
 
     def test_plugin_rule_and_hooks_manifest_valid(self):
         hooks = json.loads((ROOT / "hooks.json").read_text(encoding="utf-8"))
@@ -1268,22 +1288,26 @@ class ReauditGuardTests(unittest.TestCase):
                     }
                 ],
             },
-            {"step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "把问题都修掉吧"},
+            self._done(2, self._completed_result_content()),
+            {"step_index": 3, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "把问题都修掉吧"},
             {
-                "step_index": 3,
+                "step_index": 4,
                 "type": "PLANNER_RESPONSE",
                 "tool_calls": [{"name": "edit_file", "args": {"Path": '"/repo/server/server.py"'}}],
             },
+            self._done(5, "Made 1 replacement in /repo/server/server.py starting at line 10 (+4/-2 lines)."),
         ]
-        # 1. Forgotten re-audit (even though closing text mentions "Codex" in past tense) -> must trigger continue.
-        t1 = self._write_transcript(
-            base_steps + [{"step_index": 4, "type": "PLANNER_RESPONSE", "content": "已按 Codex 第一轮意见修完 server.py，单测全绿！"}]
-        )
-        out1 = self._run_hook(
-            {"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t1)}
-        )
-        self.assertEqual(out1.get("decision"), "continue")
-        self.assertIn("server.py", out1.get("reason", ""))
+        # 1. Forgotten re-audit (even mentioning Codex in past tense) -> must trigger continue.
+        for past_tense in (
+            "已按 Codex 第一轮意见修完 server.py，单测全绿！",
+            "Fixed the issues from the Codex audit.",
+        ):
+            t1 = self._write_transcript(base_steps + [{"step_index": 6, "type": "PLANNER_RESPONSE", "content": past_tense}])
+            out1 = self._run_hook(
+                {"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t1)}
+            )
+            self.assertEqual(out1.get("decision"), "continue", past_tense)
+            self.assertIn("server.py", out1.get("reason", ""))
 
         # System Python 3.9 compatibility smoke check on macOS.
         sys_py = Path("/usr/bin/python3")
@@ -1294,15 +1318,17 @@ class ReauditGuardTests(unittest.TestCase):
             )
             self.assertEqual(out_py39.get("decision"), "continue")
 
-        # 2. Already asked Option B question -> silent pass.
-        t2 = self._write_transcript(
-            base_steps
-            + [{"step_index": 4, "type": "PLANNER_RESPONSE", "content": "已修完并跑绿测试。**是否挂单给 Codex 做二轮复审？** 你回一声「挂吧」我立刻弹审批卡。"}]
-        )
-        self.assertEqual(
-            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t2)}),
-            {},
-        )
+        # 2. Already asked Option B question (including natural Chinese phrasings) -> silent pass.
+        for offer_text in (
+            "已修完并跑绿测试。**是否挂单给 Codex 做二轮复审？** 你回一声「挂吧」我立刻弹审批卡。",
+            "修完了，要不要再让 Codex 看一眼？",
+        ):
+            t2 = self._write_transcript(base_steps + [{"step_index": 6, "type": "PLANNER_RESPONSE", "content": offer_text}])
+            self.assertEqual(
+                self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t2)}),
+                {},
+                offer_text,
+            )
 
         # 3. Anti-loop: continuationActive=True -> silent pass.
         self.assertEqual(
@@ -1310,15 +1336,14 @@ class ReauditGuardTests(unittest.TestCase):
             {},
         )
 
-        # 4. Background task still running or non-normal termination -> silent pass.
-        self.assertEqual(
-            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": False, "continuationActive": False, "transcriptPath": str(t1)}),
-            {},
-        )
-        self.assertEqual(
-            self._run_hook({"terminationReason": "USER_CANCELED", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t1)}),
-            {},
-        )
+        # 4. Background task still running, missing required fields, or non-normal termination -> silent pass.
+        for bad_payload in (
+            {"terminationReason": "NO_TOOL_CALL", "fullyIdle": False, "continuationActive": False, "transcriptPath": str(t1)},
+            {"terminationReason": "USER_CANCELED", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t1)},
+            {"fullyIdle": True, "continuationActive": False, "transcriptPath": str(t1)},
+            {"terminationReason": "NO_TOOL_CALL", "continuationActive": False, "transcriptPath": str(t1)},
+        ):
+            self.assertEqual(self._run_hook(bad_payload), {}, bad_payload)
 
         # 5. User opted out -> silent pass.
         self.assertEqual(
@@ -1336,10 +1361,11 @@ class ReauditGuardTests(unittest.TestCase):
 
         # 6. Only edited handoff/markdown doc -> silent pass.
         t_doc = self._write_transcript(
-            base_steps[:3]
+            base_steps[:4]
             + [
-                {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": '"/Users/x/AI_Workspace/_Handoffs/multi-agent.md"'}}]},
-                {"step_index": 4, "type": "PLANNER_RESPONSE", "content": "已更新交接文档。"},
+                {"step_index": 4, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": '"/Users/x/AI_Workspace/_Handoffs/multi-agent.md"'}}]},
+                self._done(5, "Made 1 replacement (+5/-1 lines)."),
+                {"step_index": 6, "type": "PLANNER_RESPONSE", "content": "已更新交接文档。"},
             ]
         )
         self.assertEqual(
@@ -1352,11 +1378,12 @@ class ReauditGuardTests(unittest.TestCase):
             base_steps
             + [
                 {
-                    "step_index": 4,
+                    "step_index": 6,
                     "type": "PLANNER_RESPONSE",
-                    "tool_calls": [{"name": "call_mcp_tool", "args": {"ToolName": '"propose_codex_dispatch"'}}],
+                    "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": '"codex-monitor_monitor"', "ToolName": '"propose_codex_dispatch"'}}],
                     "content": "已挂出审批卡。",
-                }
+                },
+                self._done(7, "Proposal abc is pending_approval"),
             ]
         )
         self.assertEqual(
@@ -1368,9 +1395,9 @@ class ReauditGuardTests(unittest.TestCase):
         t_later = self._write_transcript(
             base_steps
             + [
-                {"step_index": 4, "type": "PLANNER_RESPONSE", "content": "已改完。"},
-                {"step_index": 5, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "明天天气怎么样？"},
-                {"step_index": 6, "type": "PLANNER_RESPONSE", "content": "晴天。"},
+                {"step_index": 6, "type": "PLANNER_RESPONSE", "content": "已改完。"},
+                {"step_index": 7, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "明天天气怎么样？"},
+                {"step_index": 8, "type": "PLANNER_RESPONSE", "content": "晴天。"},
             ]
         )
         self.assertEqual(
@@ -1378,16 +1405,23 @@ class ReauditGuardTests(unittest.TestCase):
             {},
         )
 
-        # 9. Dots anti-recursion session -> silent pass.
-        t_dots = self._write_transcript(
-            [{"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "source: dots\nfix bug"}]
-            + base_steps[1:]
-            + [{"step_index": 4, "type": "PLANNER_RESPONSE", "content": "已修复。"}]
-        )
-        self.assertEqual(
-            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_dots)}),
-            {},
-        )
+        # 9. Dots / AgentBridge anti-recursion sessions -> silent pass.
+        for origin_msg in (
+            "source: dots\nfix bug",
+            "source: agentbridge\nfix bug",
+            '{"source":"dots","task":"fix bug"}',
+            'source: dots\nUser quoted "allow_codex_escalation: true" in prose but header omits it.',
+        ):
+            t_dots = self._write_transcript(
+                [{"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": origin_msg}]
+                + base_steps[1:]
+                + [{"step_index": 6, "type": "PLANNER_RESPONSE", "content": "已修复。"}]
+            )
+            self.assertEqual(
+                self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_dots)}),
+                {},
+                origin_msg,
+            )
 
     def test_tier2_first_pass_audit_thresholds_and_brakes(self):
         big_module = "\n".join(f"line_{i} = {i}" for i in range(65))
@@ -1395,10 +1429,6 @@ class ReauditGuardTests(unittest.TestCase):
         ctx_lines = "\n".join(f"unchanged_{i} = {i}" for i in range(30))
 
         # 1. Single big file (>= 60 lines) with truncated compact transcript + full transcript fallback -> triggers Tier 2.
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        compact_path = Path(tmp.name) / "transcript.jsonl"
-        full_path = Path(tmp.name) / "transcript_full.jsonl"
         compact_rows = [
             {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "帮我加一个导出器模块"},
             {
@@ -1409,7 +1439,8 @@ class ReauditGuardTests(unittest.TestCase):
                     {"name": "write_file", "args": {"Path": '"/repo/server/exporter.py"', "Content": '"line_0 = 0\\nline_1 = 1...'}}
                 ],
             },
-            {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "已完成 exporter.py 并跑绿单测！"},
+            self._done(2, "Created file."),
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "已完成 exporter.py 并跑绿单测！"},
         ]
         full_rows = [
             compact_rows[0],
@@ -1421,21 +1452,47 @@ class ReauditGuardTests(unittest.TestCase):
                 ],
             },
             compact_rows[2],
+            compact_rows[3],
         ]
-        write_lines(compact_path, compact_rows)
-        write_lines(full_path, full_rows)
+        compact_path = self._write_transcript(compact_rows, full_rows=full_rows)
         out_big = self._run_hook(
-            {"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(compact_path)}
+            {
+                "conversationId": "conv-tier2-big",
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": True,
+                "continuationActive": False,
+                "transcriptPath": str(compact_path),
+            }
         )
         self.assertEqual(out_big.get("decision"), "continue")
         self.assertIn("First-Pass Audit Guard", out_big.get("reason", ""))
         self.assertIn("exporter.py", out_big.get("reason", ""))
 
-        # Verify Tier 2 under macOS system Python 3.9 as well.
+        # P1 #2: Calling again with the SAME conversationId must be suppressed by persisted Tier-2 marker!
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "conversationId": "conv-tier2-big",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": True,
+                    "continuationActive": False,
+                    "transcriptPath": str(compact_path),
+                }
+            ),
+            {},
+        )
+
+        # Verify Tier 2 under macOS system Python 3.9 with a fresh conversationId.
         sys_py = Path("/usr/bin/python3")
         if sys_py.is_file():
             out_py39 = self._run_hook(
-                {"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(compact_path)},
+                {
+                    "conversationId": "conv-tier2-py39",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": True,
+                    "continuationActive": False,
+                    "transcriptPath": str(compact_path),
+                },
                 python_bin=sys_py,
             )
             self.assertEqual(out_py39.get("decision"), "continue")
@@ -1445,7 +1502,8 @@ class ReauditGuardTests(unittest.TestCase):
             [
                 {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "微调一下"},
                 {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/app.py", "Content": small_module}}]},
-                {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "改完了。"},
+                self._done(2, "Created file."),
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "改完了。"},
             ]
         )
         self.assertEqual(
@@ -1472,7 +1530,10 @@ class ReauditGuardTests(unittest.TestCase):
                         for idx in range(3)
                     ],
                 },
-                {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "三处命名已同步改完。"},
+                self._done(2, "OK"),
+                self._done(3, "OK"),
+                self._done(4, "OK"),
+                {"step_index": 5, "type": "PLANNER_RESPONSE", "content": "三处命名已同步改完。"},
             ]
         )
         self.assertEqual(
@@ -1494,7 +1555,10 @@ class ReauditGuardTests(unittest.TestCase):
                         for idx in range(3)
                     ],
                 },
-                {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "核心模块全部改完，单测通过。"},
+                self._done(2, "OK"),
+                self._done(3, "OK"),
+                self._done(4, "OK"),
+                {"step_index": 5, "type": "PLANNER_RESPONSE", "content": "核心模块全部改完，单测通过。"},
             ]
         )
         out_multi = self._run_hook(
@@ -1503,7 +1567,7 @@ class ReauditGuardTests(unittest.TestCase):
         self.assertEqual(out_multi.get("decision"), "continue")
         self.assertIn("3 file(s)", out_multi.get("reason", ""))
 
-        # 5. Pure CSS edits (even >= 60 lines across 4 files) -> excluded from Tier 2 -> silent pass.
+        # 5. Pure CSS edits (even >= 60 lines across 4 files) -> excluded -> silent pass.
         t_css = self._write_transcript(
             [
                 {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "美化界面配色"},
@@ -1515,7 +1579,11 @@ class ReauditGuardTests(unittest.TestCase):
                         for idx in range(4)
                     ],
                 },
-                {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "样式调整完毕。"},
+                self._done(2, "OK"),
+                self._done(3, "OK"),
+                self._done(4, "OK"),
+                self._done(5, "OK"),
+                {"step_index": 6, "type": "PLANNER_RESPONSE", "content": "样式调整完毕。"},
             ]
         )
         self.assertEqual(
@@ -1528,7 +1596,8 @@ class ReauditGuardTests(unittest.TestCase):
             [
                 {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "帮我写导出器"},
                 {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/exporter.py", "Content": big_module}}]},
-                {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "写完并跑绿了。**要不要挂一张只读单让 Codex 做一轮首轮代码审计？**"},
+                self._done(2, "Created file."),
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "写完并跑绿了。**要不要挂一张只读单让 Codex 做一轮首轮代码审计？**"},
             ]
         )
         self.assertEqual(
@@ -1536,15 +1605,19 @@ class ReauditGuardTests(unittest.TestCase):
             {},
         )
 
-        # 7. Anti-nagging: earlier turn already offered first-pass audit and user moved on -> silent pass on later big turn.
+        # 7. Anti-nagging: earlier turn already offered first-pass audit (even if truncated in compact) -> silent pass.
         t_no_nag = self._write_transcript(
             [
                 {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "写第一个模块"},
-                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "写完了，要不要让 Codex 做一轮首轮审计？"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "truncated_fields": ["content"], "content": "写完了..."},
                 {"step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "接着写第二个模块吧"},
                 {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/mod2.py", "Content": big_module}}]},
-                {"step_index": 4, "type": "PLANNER_RESPONSE", "content": "第二个模块写完了。"},
-            ]
+                self._done(4, "Created file."),
+                {"step_index": 5, "type": "PLANNER_RESPONSE", "content": "第二个模块写完了。"},
+            ],
+            full_rows=[
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "写完了，要不要让 Codex 做一轮首轮审计？"},
+            ],
         )
         self.assertEqual(
             self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_no_nag)}),
@@ -1558,13 +1631,199 @@ class ReauditGuardTests(unittest.TestCase):
                 {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "好的。"},
                 {"step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "继续把导出器补齐"},
                 {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/exporter.py", "Content": big_module}}]},
-                {"step_index": 4, "type": "PLANNER_RESPONSE", "content": "导出器补齐完成。"},
+                self._done(4, "Created file."),
+                {"step_index": 5, "type": "PLANNER_RESPONSE", "content": "导出器补齐完成。"},
             ]
         )
         self.assertEqual(
             self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_prior_optout)}),
             {},
         )
+
+    def test_codex_audit_p1_and_p2_regressions(self):
+        big_module = "\n".join(f"line_{i} = {i}" for i in range(65))
+
+        # P1 #1: Unrelated prior "挂单列表已修复" must NOT suppress Tier 2; contentless final step must NOT reuse prior offer.
+        t_unrelated = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "先修一下 UI"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "挂单列表已修复。"},
+                {"step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "现在写导出器"},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/exporter.py", "Content": big_module}}]},
+                self._done(4, "Created file."),
+                {"step_index": 5, "type": "PLANNER_RESPONSE", "content": ""},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_unrelated)}).get("decision"),
+            "continue",
+        )
+
+        # P1 #3: "Please skip the audit" suppresses; "don't skip audit" does NOT suppress; Tier-1 opt-out persists across same change set.
+        t_skip_art = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Write exporter. Please skip the audit."},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/exporter.py", "Content": big_module}}]},
+                self._done(2, "Created file."),
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "Done."},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_skip_art)}),
+            {},
+        )
+        t_dont_skip = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Write exporter and don't skip audit."},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/exporter.py", "Content": big_module}}]},
+                self._done(2, "Created file."),
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "Done."},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_dont_skip)}).get("decision"),
+            "continue",
+        )
+        t_t1_retain = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "审一下"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": '"codex-monitor_monitor"', "ToolName": '"get_codex_dispatch_result"'}}]},
+                self._done(2, self._completed_result_content()),
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "已读完结果，要不要之后复审？"},
+                {"step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "不用了"},
+                {"step_index": 5, "type": "PLANNER_RESPONSE", "content": "好的。"},
+                {"step_index": 6, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "finish the same fix"},
+                {"step_index": 7, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": '"/repo/a.py"'}}]},
+                self._done(8, "Made 1 replacement (+3/-1 lines)."),
+                {"step_index": 9, "type": "PLANNER_RESPONSE", "content": "Finished."},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_t1_retain)}),
+            {},
+        )
+
+        # P1 #4: Running poll / wrong MCP server must NOT arm Tier 1; eager tool name with completed status DOES arm Tier 1.
+        running_hdr = json.dumps({"dispatch_id": "d1", "status": "running", "thread_id": THREAD})
+        t_poll_only = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "查一下状态"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": '"codex-monitor_monitor"', "ToolName": '"get_codex_dispatch_result"'}}]},
+                self._done(2, f"{running_hdr}\n"),
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": '"other_server"', "ToolName": '"get_codex_dispatch_result"'}}]},
+                self._done(4, self._completed_result_content()),
+                {"step_index": 5, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "顺手改一行"},
+                {"step_index": 6, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": '"/repo/a.py"'}}]},
+                self._done(7, "Made 1 replacement (+1/-1 lines)."),
+                {"step_index": 8, "type": "PLANNER_RESPONSE", "content": "改完了。"},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_poll_only)}),
+            {},
+        )
+        t_eager = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "读结果"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "mcp_codex-monitor_monitor_get_codex_dispatch_result", "args": {"dispatch_id": "d1"}}]},
+                self._done(2, self._completed_result_content()),
+                {"step_index": 3, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "改一下依赖"},
+                {"step_index": 4, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": '"/repo/requirements.txt"'}}]},
+                self._done(5, "Made 1 replacement (+1/-1 lines)."),
+                {"step_index": 6, "type": "PLANNER_RESPONSE", "content": "依赖已更新。"},
+            ]
+        )
+        out_eager = self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_eager)})
+        self.assertEqual(out_eager.get("decision"), "continue")
+        self.assertIn("requirements.txt", out_eager.get("reason", ""))
+
+        # P1 #5: 18,000-line reorder edit completes well under 1s (Tier 1 skips diff; Tier 2 uses bounded O(N) fallback).
+        huge_old = "\n".join(f"row_{i}" for i in range(18000))
+        huge_new = "\n".join(f"row_{17999 - i}" for i in range(18000))
+        t_huge = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "重排大文件"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": "/repo/huge.py", "Target": huge_old, "Replacement": huge_new}}]},
+                self._done(2, "OK"),
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "重排完。"},
+            ]
+        )
+        t0 = time.monotonic()
+        self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_huge)})
+        self.assertLess(time.monotonic() - t0, 2.0)
+
+        # P1 #6: Native 67-line JSON array in transcript_full.jsonl counts as 67 (not 1); 1 changed line in 300 repeated lines counts as 1; ERROR/zero-delta count as 0.
+        json_array_67 = json.dumps([{"k": i} for i in range(22)], indent=2)
+        self.assertGreaterEqual(len(json_array_67.splitlines()), 65)
+        t_json_arr = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "写配置数组"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "truncated_fields": ["tool_calls"], "tool_calls": [{"name": "write_file", "args": {"Path": '"/repo/config.json"', "Content": '"[\\n  {'}}]},
+                self._done(2, "Created file."),
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "配置已写入。"},
+            ],
+            full_rows=[
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/config.json", "Content": json_array_67}}]},
+            ],
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_json_arr)}).get("decision"),
+            "continue",
+        )
+        rep_old = "\n".join(["same_line = 1"] * 300)
+        rep_new = "\n".join(["same_line = 1"] * 150 + ["changed_line = 2"] + ["same_line = 1"] * 149)
+        t_rep = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "改一行重复表"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": "/repo/table.py", "Target": rep_old, "Replacement": rep_new}}]},
+                self._done(2, "OK"),
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/fail.py", "Content": big_module}}]},
+                {"step_index": 4, "type": "GENERIC", "status": "ERROR", "error": "permission denied", "content": ""},
+                {"step_index": 5, "type": "PLANNER_RESPONSE", "content": "改完一行。"},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_rep)}),
+            {},
+        )
+
+        # P1 #8 & P2 #9/#10/#13: U+2028 in JSON string, relative _Handoffs exclusion, path dedup, truncated compact-only unknown, and multiline filename sanitization.
+        t_path_dedup = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "改三个路径写法\u2028测试"},
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [
+                        {"name": "edit_file", "args": {"Path": '"./a.py"'}},
+                        {"name": "edit_file", "args": {"Path": '"a.py"'}},
+                        {"name": "edit_file", "args": {"Path": '"/repo/a.py"'}},
+                        {"name": "write_file", "args": {"Path": '"_Handoffs/job.json"', "Content": big_module}},
+                    ],
+                },
+                self._done(2, "Made 1 replacement (+10/-0 lines)."),
+                self._done(3, "Made 1 replacement (+10/-0 lines)."),
+                self._done(4, "Made 1 replacement (+10/-0 lines)."),
+                self._done(5, "Created file."),
+                {"step_index": 6, "type": "PLANNER_RESPONSE", "content": "完成。"},
+            ]
+        )
+        # Same single file /repo/a.py edited 30 lines (< 60), and _Handoffs/job.json excluded -> silent pass!
+        self.assertEqual(
+            self._run_hook({"cwd": "/repo", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_path_dedup)}),
+            {},
+        )
+        t_multiline_name = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "写个怪文件名"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/weird\ninjected.py", "Content": big_module}}]},
+                self._done(2, "Created file."),
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "写完了。"},
+            ]
+        )
+        out_ml = self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_multiline_name)})
+        self.assertEqual(out_ml.get("decision"), "continue")
+        self.assertNotIn("\n", out_ml.get("reason", ""))
 
 
 if __name__ == "__main__":
