@@ -5,11 +5,34 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 
 THREAD = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+ISO_FRAC = re.compile(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})\.(\d+)(.*)$")
 OUTPUT_LIMIT = 12 * 1024
 REPLY_LIMIT = 40 * 1024
+
+
+def parse_iso_timestamp(value, *, require_tz=False, max_len=64):
+    if not isinstance(value, str) or len(value) > max_len:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    match = ISO_FRAC.match(text)
+    if match:
+        frac = (match.group(2) + "000000")[:6]
+        text = f"{match.group(1)}.{frac}{match.group(3)}"
+    try:
+        stamp = datetime.fromisoformat(text)
+        if require_tz and stamp.tzinfo is None:
+            return None
+        return stamp.timestamp()
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
 
 
 def clip(value, limit):
@@ -36,17 +59,24 @@ def objects(path):
                 yield value
 
 
-def read_preview(path, limit):
+def read_preview_with_flag(path, limit):
     if not path or not path.is_file() or path.is_symlink():
-        return ""
+        return "", False
     with path.open("rb") as f:
-        return clip(f.read(limit + 4).decode("utf-8", "replace"), limit)
+        raw = f.read(limit + 4)
+    truncated = len(raw) > limit
+    return clip(raw.decode("utf-8", "replace"), limit), truncated
+
+
+def read_preview(path, limit):
+    return read_preview_with_flag(path, limit)[0]
 
 
 def parse_events(path: Path | None):
     steps = {}
     thread = usage = outcome = error = None
     last_message = last_message_id = None
+    last_message_truncated = False
     last_kind = None
     for index, event in enumerate(objects(path) if path else ()):
         kind = event.get("type")
@@ -116,7 +146,9 @@ def parse_events(path: Path | None):
                     text=clip(message, OUTPUT_LIMIT),
                 )
                 if item_type == "agent_message" and done:
-                    last_message, last_message_id = clip(message, REPLY_LIMIT), ident
+                    raw_msg = message if isinstance(message, str) else ""
+                    last_message_truncated = len(raw_msg.encode("utf-8", "replace")) > REPLY_LIMIT
+                    last_message, last_message_id = clip(raw_msg, REPLY_LIMIT), ident
             elif item_type == "web_search":
                 action = item.get("action")
                 action = action if isinstance(action, dict) else {}
@@ -184,4 +216,5 @@ def parse_events(path: Path | None):
         web_search_count=counts["web_search"],
         error_message=error,
         last_message=last_message if outcome == "completed" else "",
+        last_message_truncated=last_message_truncated if outcome == "completed" else False,
     )

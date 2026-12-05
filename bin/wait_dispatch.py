@@ -18,13 +18,30 @@ from server.store import Store, TERMINAL, pick
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dispatch_id")
-    parser.add_argument("--timeout", type=float, default=3600)
+    parser.add_argument("--timeout", type=float, default=3600, help="Execution timeout seconds after approval (0 for immediate check)")
+    parser.add_argument(
+        "--approval-timeout",
+        type=float,
+        default=None,
+        help="Optional timeout seconds while pending_approval (default: unbounded unless --timeout=0)",
+    )
     parser.add_argument("--poll", type=float, default=1.0)
     args = parser.parse_args()
-    if not math.isfinite(args.timeout) or not math.isfinite(args.poll) or args.timeout < 0 or args.poll <= 0:
-        parser.error("--timeout must be finite and nonnegative, --poll finite and positive")
+    if (
+        not math.isfinite(args.timeout)
+        or not math.isfinite(args.poll)
+        or args.timeout < 0
+        or args.poll <= 0
+        or (args.approval_timeout is not None and (not math.isfinite(args.approval_timeout) or args.approval_timeout < 0))
+    ):
+        parser.error("--timeout and --approval-timeout must be finite and nonnegative, --poll finite and positive")
     runner = Runner(Store())
-    deadline = time.monotonic() + args.timeout
+    approval_deadline = (
+        time.monotonic() + args.approval_timeout
+        if args.approval_timeout is not None
+        else (time.monotonic() if args.timeout == 0 else None)
+    )
+    exec_deadline = None
     while True:
         try:
             rec = runner.reconcile(args.dispatch_id)
@@ -35,11 +52,25 @@ def main():
         if rec["status"] in TERMINAL:
             code = 0
             break
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            code = 124
-            break
-        time.sleep(min(args.poll, remaining))
+        now = time.monotonic()
+        if rec["status"] == "pending_approval":
+            if approval_deadline is not None:
+                remaining = approval_deadline - now
+                if remaining <= 0:
+                    code = 124
+                    break
+                sleep_for = min(args.poll, remaining)
+            else:
+                sleep_for = args.poll
+        else:
+            if exec_deadline is None:
+                exec_deadline = now + args.timeout
+            remaining = exec_deadline - now
+            if remaining <= 0:
+                code = 124
+                break
+            sleep_for = min(args.poll, remaining)
+        time.sleep(sleep_for)
     fields = (
         "dispatch_id status thread_id exit_code output_file events_file reject_reason error_message".split()
     )

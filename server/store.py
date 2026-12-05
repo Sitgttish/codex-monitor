@@ -17,7 +17,17 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .events import OUTPUT_LIMIT, REPLY_LIMIT, THREAD, clip, objects, parse_events, read_preview, wire_size
+from .events import (
+    OUTPUT_LIMIT,
+    REPLY_LIMIT,
+    THREAD,
+    clip,
+    objects,
+    parse_events,
+    parse_iso_timestamp,
+    read_preview_with_flag,
+    wire_size,
+)
 from .quota import Quota
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
@@ -29,7 +39,7 @@ TERMINAL = {"completed", "rejected", "failed", "cancelled"}
 ROUND_FIELDS = """dispatch_id status created_at approved_at started_at finished_at model effort sandbox fast_mode work_dir
     objective human_summary source_conversation context_summary context_files prompt prompt_line_count
     thread_id resume_session_id gemini_model steps
-    command_count web_search_count file_change_count usage final_reply output_file events_file exit_code reject_reason
+    command_count web_search_count file_change_count usage final_reply final_reply_truncated output_file events_file exit_code reject_reason
     error_message pid duration_seconds""".split()
 CARD_FIELDS = """dispatch_id resume_session_id project_name work_dir objective human_summary source_conversation
     context_summary context_files prompt prompt_line_count model effort sandbox fast_mode gemini_model created_at status""".split()
@@ -47,12 +57,8 @@ def iso(timestamp=None):
 
 
 def seconds(stamp):
-    try:
-        if isinstance(stamp, str) and stamp.endswith("Z"):
-            stamp = stamp[:-1] + "+00:00"
-        return datetime.fromisoformat(stamp).timestamp()
-    except (ValueError, TypeError, OverflowError):
-        return 0
+    parsed = parse_iso_timestamp(stamp)
+    return parsed if parsed is not None else 0
 
 
 def normalize_dir(value):
@@ -403,19 +409,34 @@ class Store:
         record["updated_at"] = iso()
         atomic_write(self.record_path(record["dispatch_id"]), json.dumps(record, ensure_ascii=False))
 
-    def thread_work_dir(self, thread_id, idx=None):
+    def verified_thread_work_dirs(self, thread_id, idx=None, exclude_dispatch_id=None):
         idx = idx if idx is not None else self.index()
         key = idx["aliases"].get(thread_id)
         if not key or key not in idx["sessions"]:
-            return None
-        summary, rounds = idx["sessions"][key]
+            return []
+        _, rounds = idx["sessions"][key]
+        dirs = []
         for r in rounds:
-            if r.get("thread_id") == thread_id and r.get("work_dir"):
-                return r["work_dir"]
-        for r in rounds:
-            if r.get("work_dir"):
-                return r["work_dir"]
-        return summary.get("work_dir") or None
+            if r.get("dispatch_id") == exclude_dispatch_id:
+                continue
+            if r.get("status") in ("pending_approval", "rejected"):
+                continue
+            if r.get("thread_id") != thread_id:
+                continue
+            raw_dir = r.get("work_dir")
+            if not isinstance(raw_dir, str) or not raw_dir.strip():
+                continue
+            p = Path(raw_dir).expanduser()
+            if not p.is_absolute():
+                continue
+            norm = normalize_dir(str(p))
+            if norm and norm not in dirs:
+                dirs.append(norm)
+        return dirs
+
+    def thread_work_dir(self, thread_id, idx=None, exclude_dispatch_id=None):
+        dirs = self.verified_thread_work_dirs(thread_id, idx, exclude_dispatch_id=exclude_dispatch_id)
+        return dirs[0] if len(dirs) == 1 else None
 
     def propose(
         self,
@@ -443,11 +464,22 @@ class Store:
             idx = self.index()
             if not THREAD.fullmatch(resume_session_id) or resume_session_id not in idx["threads"]:
                 raise ValueError("Can only resume a thread observed in Gemini bridge logs")
-            orig_dir = self.thread_work_dir(resume_session_id, idx)
-            if orig_dir and normalize_dir(orig_dir) != work_dir:
+            orig_dirs = self.verified_thread_work_dirs(resume_session_id, idx)
+            if not orig_dirs:
+                raise ValueError(
+                    f"Cannot safely resume thread {resume_session_id}: its original work_dir could not be verified. "
+                    "Because 'codex exec resume' keeps the original workspace sandbox, "
+                    "start a new thread (omit resume_session_id)."
+                )
+            if len(orig_dirs) > 1:
+                raise ValueError(
+                    f"Cannot safely resume thread {resume_session_id}: conflicting historical work_dirs "
+                    f"({', '.join(orig_dirs)}). Start a new thread (omit resume_session_id)."
+                )
+            if orig_dirs[0] != work_dir:
                 raise ValueError(
                     f"Cannot resume thread {resume_session_id} in a different work_dir ({work_dir}); "
-                    f"original thread work_dir is {orig_dir}. Because 'codex exec resume' keeps the "
+                    f"original thread work_dir is {orig_dirs[0]}. Because 'codex exec resume' keeps the "
                     "original workspace sandbox, start a new thread (omit resume_session_id) "
                     "or use the original work_dir."
                 )
@@ -681,13 +713,20 @@ class Store:
                 for k in ("steps", "usage", "command_count", "web_search_count", "file_change_count")
             }
         )
+        out_reply, out_trunc = read_preview_with_flag(out, REPLY_LIMIT)
+        if out_reply:
+            final_reply, final_trunc = out_reply, out_trunc
+        else:
+            final_reply = parsed["last_message"] or ""
+            final_trunc = bool(parsed.get("last_message_truncated"))
         row.update(
             thread_id=parsed["thread_id"] or rec.get("thread_id"),
             project_name=Path(rec.get("work_dir") or "").name or rec.get("work_dir") or "Gemini",
             error_message=rec.get("error_message") or parsed["error_message"],
             events_file=str(event_path) if event_path else None,
             output_file=str(out) if out else None,
-            final_reply=read_preview(out, REPLY_LIMIT) or parsed["last_message"] or "",
+            final_reply=final_reply,
+            final_reply_truncated=final_trunc,
             prompt_line_count=rec.get("prompt_line_count", len(prompt.splitlines())),
             updated_at=max(rec.get("updated_at") or rec["created_at"], updated),
         )
@@ -752,33 +791,24 @@ class Store:
             for n, (rec, ep, out, parsed, updated) in enumerate(
                 sorted(entries, key=lambda e: e[0]["created_at"])
             ):
-                stamp = seconds(rec["started_at"])
                 notes = {
                     message_key(s["text"]) for s in parsed["steps"] if s["kind"] == "commentary" and s["text"]
                 }
                 if parsed["last_message"]:
                     notes.add(message_key(parsed["last_message"]))
-                matches = [i for i, t in remaining.items() if t["messages"] & notes]
-                nearby = [i for i, t in remaining.items() if t["time"] and abs(t["time"] - stamp) <= 120]
-                candidates = matches or nearby
-                match = (
-                    min(
-                        candidates,
-                        key=lambda i: (
-                            -len(remaining[i]["messages"] & notes),
-                            abs(remaining[i]["time"] - stamp),
-                        ),
-                    )
-                    if candidates
-                    else None
-                )
-                if (
-                    match is None
-                    and len(turns) == len(entries)
-                    and n in remaining
-                    and not remaining[n]["time"]
-                ):
-                    match = n
+                # Require unique strong assistant-message fingerprint overlap so a personal turn
+                # sharing the same Codex thread can never be guessed by timestamp or ordinal.
+                scored = [
+                    (len(t["messages"] & notes), i)
+                    for i, t in remaining.items()
+                    if t["messages"] & notes
+                ]
+                match = None
+                if scored:
+                    best_score = max(score for score, _ in scored)
+                    top = [i for score, i in scored if score == best_score]
+                    if len(top) == 1:
+                        match = top[0]
                 if match is not None:
                     turn = remaining.pop(match)
                     rec.update({k: v for k, v in turn.items() if k not in ("messages", "time")})

@@ -124,9 +124,9 @@ git pull && ./setup.sh
 1. **发起一次 Codex 协作**：在 Antigravity 对话里直接说，例如：
    - *「帮我让 Codex 只读审计一下这个模块有没有并发漏洞」*
    - *「把这个复杂问题整理好发给 Codex 给个第二意见」*
-2. **在右侧面板一键审批**：Antigravity 会先做好前置排查，调用 `propose_codex_dispatch` 生成待审批卡片并自动弹出右侧 **Codex Monitor** 面板。
+2. **在聊天流中一键审批**：Antigravity 会先做好前置排查，调用 `propose_codex_dispatch` 直接在聊天正文中渲染**内联审批卡片**（无需切去右侧栏；右侧栏与左侧全局监控台也会实时同步）。
 3. **核对并点击「同意并派发给 Codex」**：可按需切换模型、推理强度、沙箱或 `⚡ Fast Mode`，确认后点击同意。
-4. **自动等待与大白话汇报**：Codex 在后台执行期间，你可以在面板实时看到执行步骤与命令；完成后 Antigravity 会自动拉取结果、本地核验并用大白话向你汇报。
+4. **自动等待与大白话汇报**：Codex 在后台执行期间，你可以在内联卡片或右侧完整监控台实时看到执行步骤与命令；完成后 Antigravity 会自动拉取结果、本地核验并用大白话向你汇报。
 
 ---
 
@@ -141,7 +141,7 @@ codex-monitor/
 ├── assets/logo.svg            # 插件矢量图标
 ├── bin/
 │   ├── codex-monitor-server   # MCP Server 启动器（优先使用插件自带 .venv）
-│   └── wait_dispatch.py       # 非轮询后台等待脚本
+│   └── wait_dispatch.py       # 后台等待脚本（审批阶段不误超时，兼容 macOS 系统 Python 3.9）
 ├── server/                    # FastMCP 后端（事件解析、进程管理、文件锁、0-Token 额度引擎）
 ├── ui/app.html                # 预编译好的零外链单文件前端（开箱即用）
 ├── ui-src/                    # TypeScript 前端源码（修改界面时才需要 Node.js）
@@ -172,9 +172,9 @@ codex-monitor/
 ./setup.sh --local
 .venv/bin/python3 -m unittest discover -s tests -v
 
-# 修改前端 ui-src/ 后重新编译单文件 ui/app.html（需要 Node.js 18+）
+# 修改前端 ui-src/ 后重新编译单文件 ui/app.html（需要 Node.js 20+）
 cd ui-src
-npm install
+npm ci
 npm run build
 ```
 

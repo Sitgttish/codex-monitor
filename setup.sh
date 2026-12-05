@@ -7,10 +7,31 @@ set -euo pipefail
 #   2. clone 到其他目录：运行 ./setup.sh 会自动安装/同步到 ~/.gemini/config/plugins/codex-monitor 并初始化 .venv
 #      （如只想在当前目录开发测试，可传 --local）
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_TARGET="${HOME}/.gemini/config/plugins/codex-monitor"
 LOCAL_ONLY=false
 TARGET_DIR=""
+
+canonical_path() {
+  local raw="$1"
+  if [[ -d "$raw" ]]; then
+    (cd -P "$raw" && pwd)
+  else
+    local parent base
+    parent="$(dirname "$raw")"
+    base="$(basename "$raw")"
+    if [[ -d "$parent" ]]; then
+      echo "$(cd -P "$parent" && pwd)/${base}"
+    else
+      echo "$raw"
+    fi
+  fi
+}
+
+is_codex_monitor_dir() {
+  local dir="$1"
+  [[ -f "${dir}/plugin.json" ]] && grep -Eq '"name"[[:space:]]*:[[:space:]]*"codex-monitor"' "${dir}/plugin.json"
+}
 
 usage() {
   cat <<'EOF'
@@ -52,39 +73,49 @@ if [[ "$OS_NAME" != "Darwin" && "$OS_NAME" != "Linux" ]]; then
   echo "警告：检测到系统为 ${OS_NAME}。Codex Monitor 当前原生支持 macOS / Linux（Windows 请在 WSL2 内使用）。" >&2
 fi
 
-# 决定目标插件目录
+# 决定目标插件目录并规范化路径，防止相对路径/软链绕过检查或误伤无关目录
 if [[ "$LOCAL_ONLY" == true ]]; then
   INSTALL_DIR="$SCRIPT_DIR"
 elif [[ -n "$TARGET_DIR" ]]; then
-  INSTALL_DIR="$TARGET_DIR"
+  INSTALL_DIR="$(canonical_path "$TARGET_DIR")"
 elif [[ "$SCRIPT_DIR" == "${HOME}/.gemini/config/plugins/"* ]]; then
   INSTALL_DIR="$SCRIPT_DIR"
 else
-  INSTALL_DIR="$DEFAULT_TARGET"
+  INSTALL_DIR="$(canonical_path "$DEFAULT_TARGET")"
 fi
 
-# 如需复制到目标目录，同步运行所需文件（跳过 .git / .venv / node_modules / __pycache__）
+OWNED_ITEMS=(plugin.json mcp_config.json requirements.txt setup.sh README.md LICENSE assets bin server ui skills)
+
+# 如需复制到目标目录，仅同步插件自有文件，严禁对未知非空目录执行整目录 --delete
 if [[ "$INSTALL_DIR" != "$SCRIPT_DIR" ]]; then
+  if [[ -e "$INSTALL_DIR" && ! -d "$INSTALL_DIR" ]]; then
+    echo "错误：目标路径不是目录：${INSTALL_DIR}" >&2
+    exit 1
+  fi
+  if [[ -d "$INSTALL_DIR" && -n "$(ls -A "$INSTALL_DIR" 2>/dev/null || true)" ]] && ! is_codex_monitor_dir "$INSTALL_DIR"; then
+    echo "错误：目标目录非空且未识别为 codex-monitor 插件目录，已拒绝写入以防误删无关文件：${INSTALL_DIR}" >&2
+    echo "请指定空目录或已有的 codex-monitor 插件目录。" >&2
+    exit 1
+  fi
   echo "==> 正在安装插件文件到: ${INSTALL_DIR}"
   mkdir -p "$INSTALL_DIR"
-  if command -v rsync >/dev/null 2>&1; then
-    rsync -a --delete \
-      --exclude '.git/' \
-      --exclude '.venv/' \
-      --exclude '__pycache__/' \
-      --exclude 'ui-src/node_modules/' \
-      --exclude '.monitor-data/' \
-      --exclude '.DS_Store' \
-      "${SCRIPT_DIR}/" "${INSTALL_DIR}/"
-  else
-    for item in plugin.json mcp_config.json requirements.txt setup.sh README.md LICENSE assets bin server ui skills; do
-      if [[ -e "${SCRIPT_DIR}/${item}" ]]; then
+  for item in "${OWNED_ITEMS[@]}"; do
+    if [[ -d "${SCRIPT_DIR}/${item}" ]]; then
+      mkdir -p "${INSTALL_DIR}/${item}"
+      if command -v rsync >/dev/null 2>&1; then
+        rsync -a --delete \
+          --exclude '__pycache__/' \
+          --exclude '.DS_Store' \
+          "${SCRIPT_DIR}/${item}/" "${INSTALL_DIR}/${item}/"
+      else
         rm -rf "${INSTALL_DIR:?}/${item}"
         cp -R "${SCRIPT_DIR}/${item}" "${INSTALL_DIR}/${item}"
+        find "${INSTALL_DIR}/${item}" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
       fi
-    done
-    find "${INSTALL_DIR}" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
-  fi
+    elif [[ -f "${SCRIPT_DIR}/${item}" ]]; then
+      cp "${SCRIPT_DIR}/${item}" "${INSTALL_DIR}/${item}"
+    fi
+  done
 else
   echo "==> 原地初始化插件目录: ${INSTALL_DIR}"
 fi
@@ -147,9 +178,9 @@ else
   "${VENV_DIR}/bin/python3" -m pip install -r "${INSTALL_DIR}/requirements.txt"
 fi
 
-# 校验 Python 依赖
-echo "==> 校验 Python 依赖..."
-"${VENV_DIR}/bin/python3" -c "import mcp, psutil; from mcp.server.fastmcp import FastMCP; print('OK: mcp + psutil 就绪')"
+# 校验 Python 依赖并实际构造 FastMCP 服务（验证装饰器与资源注册兼容）
+echo "==> 校验 Python 依赖与 MCP 服务注册..."
+"${VENV_DIR}/bin/python3" -c "import sys; sys.path.insert(0, sys.argv[1]); import mcp, psutil; from server.server import create_server; create_server(); print('OK: mcp + psutil + FastMCP 注册就绪')" "${INSTALL_DIR}"
 
 # 检查 Codex CLI 与登录状态（仅提示，不阻断安装）
 CODEX_BIN=""

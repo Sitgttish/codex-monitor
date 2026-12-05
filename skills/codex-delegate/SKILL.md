@@ -26,18 +26,17 @@ description: >-
        - `sandbox` **默认必须为 `read-only`**；仅当用户明确要求让 Codex 直接修改代码时才选用 `workspace-write`，严禁使用 `danger-full-access`
        - `effort` 常规用 `high`，极复杂推导/审计可选 `xhigh` / `max`
        - `fast_mode` 默认 `false`；用户明确要求提速时设为 `true`（用户也可在审批卡片上直接切换）
-     - 可选：`context_summary`、`context_files`、`resume_session_id`（需追问同一 Codex 会话且**工作目录不变**时传入；`codex exec resume` 锁定原目录沙箱，切换目录请省略 `resume_session_id` 改开新线程）
+     - 可选：`context_summary`、`context_files`、`resume_session_id`（需追问同一 Codex 会话且**已核验原工作目录完全一致**时传入；`codex exec resume` 锁定原目录沙箱，切换目录或无法核验原目录时请省略 `resume_session_id` 改开新线程）
      > `propose_codex_dispatch` 只会落盘生成待审批卡片，并在**聊天正文中直接渲染内联审批卡**，**绝对不会**启动 Codex。
-  3. **同步右侧栏（可选）并立即挂后台监听**：
-     - 可同步调用 `open_codex_monitor(dispatch_id=...)` 更新右侧完整监控台。
-     - 发起派单后**立即**把等待脚本作为后台任务启动（零轮询循环，兼容 macOS 系统自带 Python 3.9）：
+  3. **让内联审批卡保持展开（不要在同一轮紧跟多余工具调用）**：
+     - 调完 `propose_codex_dispatch` 后**直接结束本轮回复等待用户操作**，不要在同一轮顺手再调 `open_codex_monitor` 或 `run_command`，以免 Antigravity 把多步工具调用折叠导致内联审批卡被收起。
+  4. **收到批准通知后启动后台等待并拉取完整结果**：
+     - 用户点击「同意并派发给 Codex」后，面板会自动通知本对话；立即将等待脚本作为后台任务启动（兼容 macOS 系统自带 Python 3.9，待审批阶段默认不计入执行超时）：
        ```bash
        python3 ~/.gemini/config/plugins/codex-monitor/bin/wait_dispatch.py <dispatch_id>
        ```
-       （如果插件安装在当前工作区的 `.agents/plugins/codex-monitor/`，请改用对应路径。）
-     - 无论用户是在聊天内联卡、右侧栏、还是左侧全局总览里点击 **「同意并派发给 Codex」** 或 **「拒绝」**，后台等待脚本一检测到终态就会自动唤醒当前对话；如期间又收到面板的审批通知且后台等待脚本已在运行，切勿重复启动第二个等待脚本。
-  4. **拉取并核验结果**：
-     - 等待脚本结束后，立即调用 `get_codex_dispatch_result(dispatch_id)` 读取完整结果、Token 用量和产物路径。
+       （如果插件安装在当前工作区的 `.agents/plugins/codex-monitor/`，请改用对应路径；切勿重复启动第二个等待脚本；若退出码为 `124` 表示超时而非终态，需检查任务状态。）
+     - 脚本以退出码 `0` 结束后，立即调用 `get_codex_dispatch_result(dispatch_id)` 读取结果、Token 用量和产物路径；若 `final_reply_truncated` 为 `true`，务必再读取完整的 `output_file` 原文，防止漏掉 40 KiB 之后的结论。
 
 ### 2. 一次讲透的高密度简报（保护订阅额度）
 写给 Codex 的 `prompt` 应简洁精准、一步到位，包含：

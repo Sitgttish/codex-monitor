@@ -16,6 +16,8 @@ import time
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 
+from .events import parse_iso_timestamp
+
 TAIL_BYTES = 256 * 1024
 ROLLOUT_COUNT = 5
 DISCOVERY_INTERVAL = 2
@@ -43,15 +45,7 @@ def _slug(value):
 
 
 def _timestamp(value):
-    if isinstance(value, str) and len(value) <= 40:
-        try:
-            text = value[:-1] + "+00:00" if value.endswith("Z") else value
-            stamp = datetime.fromisoformat(text)
-            if stamp.tzinfo is not None:
-                return stamp.timestamp()
-        except (ValueError, OverflowError, OSError):
-            pass
-    return None
+    return parse_iso_timestamp(value, require_tz=True, max_len=40)
 
 
 def _label(minutes):

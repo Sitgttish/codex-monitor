@@ -14,10 +14,16 @@ export type ViewMode = 'overview' | 'detail';
 
 export type SurfaceMode = 'pane' | 'global' | 'inline';
 
+export type InlineState = 'loading' | 'ready' | 'error' | 'cancelled';
+
 export interface SurfaceInfo {
   surface: SurfaceMode;
   canNotifyConversation: boolean;
   inlineDispatchId?: string | null;
+  inlineState?: InlineState;
+  inlineMessage?: string;
+  boundDispatchId?: string | null;
+  boundSessionKey?: string | null;
 }
 
 export interface NoticeBanner {
@@ -238,6 +244,7 @@ export interface DispatchRound {
   file_change_count: number;
   usage?: TokenUsage | null;
   final_reply: string;
+  final_reply_truncated?: boolean;
   output_file?: string | null;
   events_file?: string | null;
   exit_code?: number | null;

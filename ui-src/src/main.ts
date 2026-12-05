@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { MonitorView } from './render';
 import type {
   FingerprintState,
+  InlineState,
   MonitorListState,
   NoticeBanner,
   Preferences,
@@ -31,12 +32,41 @@ let busy = 0;
 let queue: Promise<void> = Promise.resolve();
 let isInlineApproval = false;
 let inlineDispatchId: string | null = null;
+let inlineState: InlineState = 'loading';
+let inlineMessage = '';
+let boundDispatchId: string | null = null;
+let boundSessionKey: string | null = null;
+let disposed = false;
+const TERMINAL_STATUSES = new Set(['completed', 'rejected', 'failed', 'cancelled']);
 
 function syncSurface() {
   const canNotify = Boolean(app.getHostCapabilities()?.message);
   const surface: SurfaceMode = isInlineApproval ? 'inline' : canNotify ? 'pane' : 'global';
   document.documentElement.dataset.surface = surface;
-  view.setSurfaceInfo({ surface, canNotifyConversation: canNotify, inlineDispatchId });
+  view.setSurfaceInfo({
+    surface,
+    canNotifyConversation: canNotify,
+    inlineDispatchId,
+    inlineState,
+    inlineMessage,
+    boundDispatchId,
+    boundSessionKey,
+  });
+}
+
+function canAutoNotifyDispatch(dispatchId: string): boolean {
+  if (!app.getHostCapabilities()?.message) return false;
+  if (isInlineApproval) return Boolean(inlineDispatchId && dispatchId === inlineDispatchId);
+  if (boundDispatchId) return dispatchId === boundDispatchId;
+  if (boundSessionKey) return selected === boundSessionKey;
+  return true;
+}
+
+function stopInlinePolling() {
+  if (timer !== undefined) {
+    window.clearInterval(timer);
+    timer = undefined;
+  }
 }
 
 // Serialize dispatch updates and polling. Quota calibration runs independently.
@@ -104,23 +134,35 @@ async function refresh(initial?: MonitorListState, focus = false) {
   const quotaVersion = quotaRevision;
   const state = initial ?? await call<MonitorListState>('app_list_state');
   const sampleTime = initial && initial === list ? listSampleTime : performance.now();
-  if (version !== revision) return;
+  if (version !== revision || disposed) return;
   const sessions = state.projects.flatMap(p => p.sessions);
-  const key = selected ?? state.pending_dispatches[0]?.session_key ?? sessions[0]?.session_key ?? null;
-  const request = dispatch ?? key;
+  let key: string | null = null;
+  let request: string | null = null;
+  if (isInlineApproval) {
+    // Inline cards must never fall back to another dispatch before their exact ID resolves.
+    key = inlineState === 'ready' ? selected : null;
+    request = inlineState === 'ready' ? inlineDispatchId : null;
+  } else {
+    key = selected ?? state.pending_dispatches[0]?.session_key ?? sessions[0]?.session_key ?? null;
+    request = dispatch ?? key;
+  }
   let session: SessionDetail | null = null;
   if (request && view.getViewMode() === 'detail') {
     try {
       session = await call<SessionDetail>('app_get_session', { session_key: request });
     } catch (err) {
-      if (state.projects.some(p => p.sessions.some(s => s.session_key === key))) throw err;
-      // A removed dispatch should not leave the panel permanently offline.
-      if (version !== revision) return;
-      const fallback = sessions[0]?.session_key;
-      if (fallback) session = await call<SessionDetail>('app_get_session', { session_key: fallback });
+      if (isInlineApproval) {
+        session = null;
+      } else {
+        if (state.projects.some(p => p.sessions.some(s => s.session_key === key))) throw err;
+        // A removed dispatch should not leave the panel permanently offline.
+        if (version !== revision || disposed) return;
+        const fallback = sessions[0]?.session_key;
+        if (fallback) session = await call<SessionDetail>('app_get_session', { session_key: fallback });
+      }
     }
   }
-  if (version !== revision) return;
+  if (version !== revision || disposed) return;
   list = state;
   listSampleTime = sampleTime;
   const snapshot = state.quota;
@@ -128,7 +170,7 @@ async function refresh(initial?: MonitorListState, focus = false) {
     || (snapshot.captured_at && Date.parse(snapshot.captured_at) >= Date.parse(quota.captured_at)))) {
     quota = snapshot;
   }
-  selected = session?.session_key ?? key;
+  selected = isInlineApproval ? (session?.session_key ?? key) : (session?.session_key ?? key);
   renderList();
   const serialized = JSON.stringify(session);
   if (rendered !== serialized || focus) {
@@ -136,7 +178,13 @@ async function refresh(initial?: MonitorListState, focus = false) {
     view.setSessionDetail(session, prefs.auto_follow);
     rendered = serialized;
   }
-  const focusId = dispatch ?? session?.rounds.at(-1)?.dispatch_id;
+  if (isInlineApproval && inlineDispatchId && session) {
+    const ownRound = session.rounds.find(r => r.dispatch_id === inlineDispatchId);
+    if (ownRound && TERMINAL_STATUSES.has(ownRound.status)) {
+      stopInlinePolling();
+    }
+  }
+  const focusId = isInlineApproval ? inlineDispatchId : (dispatch ?? session?.rounds.at(-1)?.dispatch_id);
   if (focus && focusId) {
     const card = document.querySelector<HTMLElement>(`.cm-round[data-dispatch-id="${CSS.escape(focusId)}"], .cm-approval-card[data-dispatch-id="${CSS.escape(focusId)}"]`);
     if (card) {
@@ -212,18 +260,30 @@ const view = new MonitorView(document.querySelector<HTMLElement>('#app')!, {
     void run(() => refresh(list, true));
   },
   onApprove: payload => run(async () => {
+    if (isInlineApproval && payload.dispatch_id !== inlineDispatchId) {
+      throw new Error('内联卡片尚未绑定到该派单，已阻止误审批');
+    }
     await call('app_approve_dispatch', { ...payload });
     await refreshAfterAction();
     const { dispatch_id, model, effort, sandbox, fast_mode } = payload;
     const fastLabel = fast_mode ? ' · Fast Mode' : '';
     const receipt = `我已在 Codex Monitor 批准派单 ${dispatch_id}（模型 ${model} / ${effort} / ${sandbox}${fastLabel}），Codex 已开始后台执行。如尚未启动后台 waiter，请运行 wait_dispatch.py 等待完成并核验后用大白话汇总结果。`;
-    if (app.getHostCapabilities()?.message) {
+    if (canAutoNotifyDispatch(dispatch_id)) {
       view.showToast('已批准，Codex 正在启动...');
       await message(receipt, {
         dispatchId: dispatch_id,
         tone: 'warn',
         title: '已批准并启动 Codex，但自动通知对话未送达',
         detail: 'Codex 已在后台执行。你可以点击右侧按钮复制回执发回对话，或等待后台监听自动汇总。',
+        copyText: receipt,
+      });
+    } else if (app.getHostCapabilities()?.message) {
+      view.showToast('已批准并启动 Codex（跨会话派单，未发往当前对话）', 4500);
+      view.setNoticeBanner({
+        dispatchId: dispatch_id,
+        tone: 'success',
+        title: '已批准并在后台启动 Codex（跨会话操作）',
+        detail: '该派单来自其他对话，为避免串台未自动发送到当前对话。若原对话已挂后台监听会自动汇总，或可点右侧复制回执发回原对话。',
         copyText: receipt,
       });
     } else {
@@ -238,16 +298,28 @@ const view = new MonitorView(document.querySelector<HTMLElement>('#app')!, {
     }
   }),
   onReject: payload => run(async () => {
+    if (isInlineApproval && payload.dispatch_id !== inlineDispatchId) {
+      throw new Error('内联卡片尚未绑定到该派单，已阻止误操作');
+    }
     await call('app_reject_dispatch', { ...payload });
     await refreshAfterAction();
     const rejectReceipt = `我已在 Codex Monitor 拒绝派单 ${payload.dispatch_id}。${payload.reason ? '原因：' + payload.reason : ''}`;
-    if (app.getHostCapabilities()?.message) {
+    if (canAutoNotifyDispatch(payload.dispatch_id)) {
       view.showToast('已拒绝派单');
       await message(rejectReceipt, {
         dispatchId: payload.dispatch_id,
         tone: 'warn',
         title: '已拒绝此派单，但自动通知对话未送达',
         detail: '未向 Codex 发送请求。可点击右侧复制回执告知 Gemini。',
+        copyText: rejectReceipt,
+      });
+    } else if (app.getHostCapabilities()?.message) {
+      view.showToast('已拒绝派单（跨会话操作，未发往当前对话）', 4200);
+      view.setNoticeBanner({
+        dispatchId: payload.dispatch_id,
+        tone: 'neutral',
+        title: '已拒绝此派单（跨会话操作）',
+        detail: '该派单属于其他对话，为避免串台未发送到当前对话。可点右侧复制回执告知原对话。',
         copyText: rejectReceipt,
       });
     } else {
@@ -262,6 +334,9 @@ const view = new MonitorView(document.querySelector<HTMLElement>('#app')!, {
     }
   }),
   onCancel: id => run(async () => {
+    if (isInlineApproval && id !== inlineDispatchId) {
+      throw new Error('内联卡片只能停止当前派单');
+    }
     await call('app_cancel_dispatch', { dispatch_id: id });
     await refreshAfterAction();
     view.showToast('已发送停止信号');
@@ -324,9 +399,13 @@ app.ontoolinput = ({ arguments: args }) => {
   inputTarget = { dispatch: id, thread };
   if (looksInlineProposal) {
     isInlineApproval = true;
-    inlineDispatchId = id;
+    inlineDispatchId = null;
+    inlineState = 'loading';
+    inlineMessage = '正在准备待审批派单卡片...';
+    target(null, null);
     syncSurface();
     view.setViewMode('detail');
+    return;
   }
   if (id || thread) {
     launchFocus = true;
@@ -342,6 +421,14 @@ app.ontoolresult = res => {
   if (res.isError) {
     launchFocus = false;
     target(null, null);
+    if (isInlineApproval) {
+      const textBlock = res.content?.find(b => b.type === 'text');
+      inlineDispatchId = null;
+      inlineState = 'error';
+      inlineMessage = textBlock?.type === 'text' ? textBlock.text : '派单创建失败，未生成可审批卡片。';
+      syncSurface();
+      view.setSessionDetail(null, false);
+    }
     view.showToast('无法打开指定派单');
     return;
   }
@@ -357,7 +444,25 @@ app.ontoolresult = res => {
     : typeof data.session_key === 'string' ? data.session_key
     : thread;
   isInlineApproval = inline;
-  inlineDispatchId = inline ? id : null;
+  if (inline) {
+    inlineDispatchId = id;
+    inlineState = id ? 'ready' : 'error';
+    inlineMessage = id ? '' : '未返回有效的派单 ID，已阻止显示其他派单。';
+    boundDispatchId = id;
+    boundSessionKey = sessionKey;
+    if (quotaTimer !== undefined) {
+      window.clearInterval(quotaTimer);
+      quotaTimer = undefined;
+    }
+  } else {
+    inlineDispatchId = null;
+    inlineState = 'ready';
+    inlineMessage = '';
+    if (id || thread) {
+      boundDispatchId = id;
+      boundSessionKey = sessionKey;
+    }
+  }
   syncSurface();
   const focus = !!(id || thread || inline);
   launchFocus = focus;
@@ -373,6 +478,14 @@ app.ontoolcancelled = ({ reason }) => {
   if (inputTarget?.dispatch || inputTarget?.thread) target(null, null);
   inputTarget = null;
   launchFocus = false;
+  if (isInlineApproval) {
+    inlineDispatchId = null;
+    inlineState = 'cancelled';
+    inlineMessage = reason || '派单已取消，未生成审批卡片。';
+    target(null, null);
+    syncSurface();
+    view.setSessionDetail(null, false);
+  }
   view.showToast(reason || '打开操作已取消');
 };
 app.onhostcontextchanged = applyTheme;
@@ -381,25 +494,32 @@ systemTheme.addEventListener('change', applyTheme);
 let timer: number | undefined;
 let quotaTimer: number | undefined;
 app.onteardown = async () => {
+  disposed = true;
   window.clearInterval(timer);
   window.clearInterval(quotaTimer);
+  timer = undefined;
+  quotaTimer = undefined;
   ready = false;
   return {};
 };
 await run(async () => {
   await app.connect();
+  if (disposed) return;
   syncSurface();
   view.setViewMode(isInlineApproval || launchFocus || app.getHostCapabilities()?.message ? 'detail' : 'overview');
   applyTheme();
   try { prefs = await call<Preferences>('app_get_preferences'); }
-  catch { view.showToast('未能读取偏好设置，已使用默认值'); }
+  catch { if (!disposed) view.showToast('未能读取偏好设置，已使用默认值'); }
+  if (disposed) return;
   view.setAutoFollow(prefs.auto_follow);
   applyTheme();
   ready = true;
   timer = window.setInterval(() => {
-    if (busy || !ready) return;
+    if (busy || !ready || disposed) return;
+    if (isInlineApproval && (inlineState !== 'ready' || !inlineDispatchId)) return;
     void run(async () => {
       const current = await call<FingerprintState>('app_get_fingerprint');
+      if (disposed) return;
       if (current.fingerprint !== fingerprint) await refresh();
       else {
         if (list?.running_count && view.getViewMode() === 'overview') renderList();
@@ -407,17 +527,19 @@ await run(async () => {
       }
     });
   }, 800);
-  quotaTimer = window.setInterval(() => {
-    if (ready && !busy) void refreshQuota(false);
-  }, 5 * 60 * 1000);
+  if (!isInlineApproval) {
+    quotaTimer = window.setInterval(() => {
+      if (ready && !busy && !disposed) void refreshQuota(false);
+    }, 5 * 60 * 1000);
+  }
   try {
     await refresh(launchState, launchFocus);
   } finally {
-    if (!quota && ready) {
+    if (!quota && ready && !disposed) {
       try {
         const version = quotaRevision;
         const snapshot = await call<QuotaSnapshot>('app_get_quota');
-        if (ready && version === quotaRevision) setQuota(snapshot);
+        if (ready && !disposed && version === quotaRevision) setQuota(snapshot);
       } catch { /* The standalone quota check does not affect dispatch synchronization. */ }
     }
   }

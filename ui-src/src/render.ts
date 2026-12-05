@@ -5,6 +5,7 @@ import type {
   DispatchRound,
   EffortLevel,
   ExecutionStep,
+  InlineState,
   ModelOption,
   MonitorListState,
   NoticeBanner,
@@ -220,7 +221,11 @@ export class MonitorView {
   private surface: SurfaceMode = 'pane';
   private canNotifyConversation = true;
   private inlineDispatchId: string | null = null;
-  private noticeBanner: NoticeBanner | null = null;
+  private inlineState: InlineState = 'loading';
+  private inlineMessage = '';
+  private boundDispatchId: string | null = null;
+  private boundSessionKey: string | null = null;
+  private noticeBanners = new Map<string, NoticeBanner>();
 
   private collapsedProjects = new Set<string>();
   private expandedPrompts = new Set<string>();
@@ -385,6 +390,10 @@ export class MonitorView {
           break;
         }
         case 'quota-pill': {
+          if (this.surface === 'inline') {
+            this.showToast('内联审批卡仅处理当前派单，完整额度请从右侧/左侧打开 Codex Monitor');
+            break;
+          }
           if (this.viewMode !== 'overview') {
             this.setViewMode('overview', true);
           } else if (this.callbacks.onRefreshQuota) {
@@ -501,7 +510,9 @@ export class MonitorView {
           break;
         }
         case 'dismiss-notice': {
-          this.setNoticeBanner(null);
+          const id = target.dataset.dispatchId ?? '';
+          if (id) this.dismissNoticeBanner(id);
+          else this.setNoticeBanner(null);
           break;
         }
       }
@@ -641,6 +652,18 @@ export class MonitorView {
     if (info.inlineDispatchId !== undefined) {
       this.inlineDispatchId = info.inlineDispatchId;
     }
+    if (info.inlineState !== undefined) {
+      this.inlineState = info.inlineState;
+    }
+    if (info.inlineMessage !== undefined) {
+      this.inlineMessage = info.inlineMessage;
+    }
+    if (info.boundDispatchId !== undefined) {
+      this.boundDispatchId = info.boundDispatchId;
+    }
+    if (info.boundSessionKey !== undefined) {
+      this.boundSessionKey = info.boundSessionKey;
+    }
     this.shellEl.classList.toggle('cm-inline-surface', info.surface === 'inline');
     if (info.surface === 'inline') {
       this.railCollapsed = true;
@@ -651,7 +674,16 @@ export class MonitorView {
   }
 
   public setNoticeBanner(notice: NoticeBanner | null): void {
-    this.noticeBanner = notice;
+    if (notice === null) {
+      this.noticeBanners.clear();
+    } else {
+      this.noticeBanners.set(notice.dispatchId, notice);
+    }
+    if (this.viewMode === 'detail') this.renderMain(false);
+  }
+
+  public dismissNoticeBanner(dispatchId: string): void {
+    this.noticeBanners.delete(dispatchId);
     if (this.viewMode === 'detail') this.renderMain(false);
   }
 
@@ -1180,6 +1212,27 @@ export class MonitorView {
   }
 
   private renderTimeline(autoScroll: boolean): void {
+    if (this.surface === 'inline' && (this.inlineState !== 'ready' || !this.inlineDispatchId)) {
+      const title =
+        this.inlineState === 'error'
+          ? '无法加载该派单审批卡'
+          : this.inlineState === 'cancelled'
+            ? '派单已取消'
+            : '正在生成待审批派单...';
+      const desc =
+        this.inlineMessage ||
+        (this.inlineState === 'loading'
+          ? '请稍候，待派单编号确认后才会显示审批按钮。'
+          : '未生成可执行派单，已屏蔽其他待审批卡片以防误操作。');
+      this.timelineInnerEl.innerHTML = `
+        <div class="cm-empty" style="min-height:140px;padding:18px 14px">
+          <div class="cm-empty-title">${escapeHtml(title)}</div>
+          <div class="cm-empty-desc">${escapeHtml(desc)}</div>
+        </div>
+      `;
+      return;
+    }
+
     const session = this.currentSession;
     if (!session || session.rounds.length === 0) {
       this.timelineInnerEl.innerHTML = `
@@ -1204,16 +1257,22 @@ export class MonitorView {
 
     let visibleRounds = session.rounds;
     if (this.surface === 'inline') {
-      const matched = this.inlineDispatchId
-        ? session.rounds.filter((r) => r.dispatch_id === this.inlineDispatchId)
-        : [];
-      visibleRounds = matched.length > 0 ? matched : session.rounds.slice(-1);
+      visibleRounds = session.rounds.filter((r) => r.dispatch_id === this.inlineDispatchId);
+      if (visibleRounds.length === 0) {
+        this.timelineInnerEl.innerHTML = `
+          <div class="cm-empty" style="min-height:140px;padding:18px 14px">
+            <div class="cm-empty-title">未找到对应派单</div>
+            <div class="cm-empty-desc">派单 ${escapeHtml(this.inlineDispatchId || '')} 尚未就绪或已被移除，已屏蔽其他卡片以防误操作。</div>
+          </div>
+        `;
+        return;
+      }
     }
 
-    const bannerHtml =
-      this.noticeBanner && visibleRounds.some((r) => r.dispatch_id === this.noticeBanner!.dispatchId)
-        ? this.renderNoticeBanner(this.noticeBanner)
-        : '';
+    const matchingBanners = visibleRounds
+      .map((r) => this.noticeBanners.get(r.dispatch_id))
+      .filter((b): b is NoticeBanner => Boolean(b));
+    const bannerHtml = matchingBanners.map((b) => this.renderNoticeBanner(b)).join('');
 
     const html =
       bannerHtml +
@@ -1236,7 +1295,7 @@ export class MonitorView {
 
   private renderNoticeBanner(notice: NoticeBanner): string {
     return `
-      <div class="cm-notice-banner tone-${escapeHtml(notice.tone)}" role="status">
+      <div class="cm-notice-banner tone-${escapeHtml(notice.tone)}" data-dispatch-id="${escapeHtml(notice.dispatchId)}" role="status">
         <div class="cm-notice-banner-main">
           <div class="cm-notice-banner-title">${escapeHtml(notice.title)}</div>
           <div class="cm-notice-banner-detail">${escapeHtml(notice.detail)}</div>
@@ -1250,7 +1309,7 @@ export class MonitorView {
                 </button>`
               : ''
           }
-          <button type="button" class="cm-icon-btn" data-action="dismiss-notice" title="关闭提示">
+          <button type="button" class="cm-icon-btn" data-action="dismiss-notice" data-dispatch-id="${escapeHtml(notice.dispatchId)}" title="关闭提示">
             ${ICONS.x}
           </button>
         </div>
@@ -1279,14 +1338,15 @@ export class MonitorView {
   private renderPromptSection(round: DispatchRound, hasHumanSummary: boolean): string {
     const expandedPrompt = this.expandedPrompts.has(round.dispatch_id);
     const expandedTech = this.expandedTechPrompts.has(round.dispatch_id);
-    const isLongPrompt = round.prompt_line_count > 7 || round.prompt.length > 360;
+    const lineCount = Number.isFinite(Number(round.prompt_line_count)) ? Math.max(0, Math.trunc(Number(round.prompt_line_count))) : 0;
+    const isLongPrompt = lineCount > 7 || round.prompt.length > 360;
 
     // When a plain-language summary is shown above, keep the dense technical prompt tucked into a crisp collapsible drawer
     if (hasHumanSummary) {
       return `
         <div class="cm-tech-prompt-drawer">
           <button type="button" class="cm-tech-prompt-toggle" data-action="toggle-tech-prompt" data-dispatch-id="${escapeHtml(round.dispatch_id)}">
-            <span>发给 Codex 的技术指令（共 ${round.prompt_line_count} 行）</span>
+            <span>发给 Codex 的技术指令（共 ${lineCount} 行）</span>
             <span>${expandedTech ? ICONS.chevronDown : ICONS.chevronRight}</span>
           </button>
           ${
@@ -1305,14 +1365,14 @@ export class MonitorView {
       <div class="cm-approval-prompt-box">
         <div class="cm-approval-prompt-label">
           <span>发给 Codex 的派单指令</span>
-          <span>${round.prompt_line_count} 行</span>
+          <span>${lineCount} 行</span>
         </div>
         <div class="cm-prompt-preview ${isLongPrompt && !expandedPrompt ? 'collapsed' : ''}">${escapeHtml(round.prompt || '(历史派单正文未记录)')}</div>
         ${fullPromptButton(round)}
         ${
           isLongPrompt
             ? `<button type="button" class="cm-expand-link" data-action="toggle-prompt" data-dispatch-id="${escapeHtml(round.dispatch_id)}">
-                ${expandedPrompt ? '收起派单内容' : `展开完整派单内容（共 ${round.prompt_line_count} 行）`}
+                ${expandedPrompt ? '收起派单内容' : `展开完整派单内容（共 ${lineCount} 行）`}
               </button>`
             : ''
         }
@@ -1459,9 +1519,16 @@ export class MonitorView {
 
           <div class="cm-approval-actions">
             <span class="cm-approval-hint">${
-              this.canNotifyConversation
-                ? '此审批由本地 UI 触发 · 批准后自动通知当前对话'
-                : '全局视图模式 · 批准后后台启动 Codex（原对话有后台监听会自动唤醒，否则可复制回执）'
+              !this.canNotifyConversation
+                ? '全局视图模式 · 批准后后台启动 Codex（原对话有后台监听会自动唤醒，否则可复制回执）'
+                : this.surface === 'pane' &&
+                    ((this.boundDispatchId && round.dispatch_id !== this.boundDispatchId) ||
+                      (!this.boundDispatchId &&
+                        this.boundSessionKey &&
+                        this.currentSession &&
+                        this.currentSession.session_key !== this.boundSessionKey))
+                  ? '跨会话浏览模式 · 为防串台不会发往当前对话，批准后可复制回执或等后台监听'
+                  : '此审批由本地 UI 触发 · 批准后自动通知当前对话'
             }</span>
             <div class="cm-approval-btns">
               <button type="button" class="cm-btn cm-btn-reject"
@@ -1602,7 +1669,11 @@ export class MonitorView {
                   <div class="cm-reply-head">
                     ${ICONS.codexMini}<span>Codex 最终回复（原文）</span>
                   </div>
-                  <div class="cm-reply-body">${replyHtml(round.final_reply)}</div>
+                  <div class="cm-reply-body">${replyHtml(round.final_reply)}${
+                    round.final_reply_truncated
+                      ? `<div class="cm-step-note" style="margin-top:8px">内容超过 40 KiB 已截断，请点击下方「打开原始报告」查看完整原文。</div>`
+                      : ''
+                  }</div>
                   <div class="cm-reply-foot">
                     <span class="cm-reply-foot-left">${round.thread_id ? `session ${escapeHtml(round.thread_id.slice(0, 12))}...` : escapeHtml(round.dispatch_id)}</span>
                     <div class="cm-reply-foot-actions">
@@ -1614,8 +1685,8 @@ export class MonitorView {
                           : ''
                       }
                       <button type="button" class="cm-btn cm-btn-ghost" data-action="copy"
-                        data-copy-text="${escapeHtml(round.final_reply)}" data-copy-label="Codex 回复">
-                        ${ICONS.copy}<span>复制回复</span>
+                        data-copy-text="${escapeHtml(round.final_reply)}" data-copy-label="${round.final_reply_truncated ? 'Codex 回复预览' : 'Codex 回复'}">
+                        ${ICONS.copy}<span>${round.final_reply_truncated ? '复制预览' : '复制回复'}</span>
                       </button>
                     </div>
                   </div>

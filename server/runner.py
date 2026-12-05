@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .events import THREAD, parse_events
-from .store import iso, normalize_dir, validate_options
+from .store import atomic_write, iso, validate_options
 
 try:
     import psutil
@@ -121,11 +121,21 @@ class Runner:
                 idx = store.index()
                 if not THREAD.fullmatch(resume) or resume not in idx["threads"]:
                     raise ValueError("Unknown Gemini resume thread")
-                orig_dir = store.thread_work_dir(resume, idx)
-                if orig_dir and normalize_dir(orig_dir) != cwd:
+                orig_dirs = store.verified_thread_work_dirs(resume, idx, exclude_dispatch_id=dispatch_id)
+                if not orig_dirs:
+                    raise ValueError(
+                        f"Cannot safely resume thread {resume}: its original work_dir could not be verified. "
+                        "Start a new thread instead."
+                    )
+                if len(orig_dirs) > 1:
+                    raise ValueError(
+                        f"Cannot safely resume thread {resume}: conflicting historical work_dirs "
+                        f"({', '.join(orig_dirs)}). Start a new thread instead."
+                    )
+                if orig_dirs[0] != cwd:
                     raise ValueError(
                         f"Cannot resume thread {resume} in a different work_dir ({cwd}); "
-                        f"original thread work_dir is {orig_dir}. Start a new thread instead."
+                        f"original thread work_dir is {orig_dirs[0]}. Start a new thread instead."
                     )
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
             stem = store.log_dir / f"codex-reply-{stamp}-{dispatch_id[:12]}"
@@ -146,8 +156,14 @@ class Runner:
                 args += ["-c", f'sandbox_mode="{rec["sandbox"]}"', "-o", str(out), resume, "-"]
             else:
                 args += ["-s", rec["sandbox"], "-C", cwd, "-o", str(out), "-"]
-            # Durably claim before spawning. The child gets no prompt until its PID
-            # and artifacts are committed. A crash can never replay an approval.
+            prompt_path = store.dispatches / (dispatch_id + ".prompt.md")
+            if prompt_path.is_symlink():
+                raise ValueError("Refusing symbolic link for prompt file")
+            if not prompt_path.is_file() or prompt_path.read_text(encoding="utf-8") != rec["prompt"]:
+                atomic_write(prompt_path, rec["prompt"])
+            # Durably claim before spawning. Passing the immutable prompt file directly
+            # as stdin ensures the surviving child receives the complete prompt even if
+            # this MCP server exits immediately after spawn.
             now = iso()
             rec.update(
                 status="running",
@@ -170,12 +186,14 @@ class Runner:
                         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                         return stack.enter_context(os.fdopen(fd, "wb"))
 
+                    pfd = os.open(prompt_path, os.O_RDONLY | os.O_NOFOLLOW)
+                    stdin_file = stack.enter_context(os.fdopen(pfd, "rb"))
                     create(out)
                     stdout, stderr = create(events), create(err)
                     proc = subprocess.Popen(
                         args,
                         cwd=cwd,
-                        stdin=subprocess.PIPE,
+                        stdin=stdin_file,
                         stdout=stdout,
                         stderr=stderr,
                         start_new_session=True,
@@ -185,7 +203,7 @@ class Runner:
                 self.managed[dispatch_id] = proc
                 watcher = threading.Thread(
                     target=self._watch,
-                    args=(dispatch_id, proc, rec["prompt"], lease),
+                    args=(dispatch_id, proc, lease),
                     name=f"codex-{dispatch_id[:12]}",
                     daemon=True,
                 )
@@ -198,7 +216,6 @@ class Runner:
                         os.killpg(proc.pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
-                    proc.stdin.close()
                     proc.wait()
                 self.managed.pop(dispatch_id, None)
                 rec.update(status="failed", finished_at=iso(), error_message=str(exc))
@@ -206,11 +223,9 @@ class Runner:
                 raise
             return rec
 
-    def _watch(self, dispatch_id, proc, prompt, lease):
-        # communicate closes stdin, handles EPIPE, reaps the child and never
-        # blocks the MCP request even when a prompt exceeds the pipe capacity.
+    def _watch(self, dispatch_id, proc, lease):
         try:
-            proc.communicate(input=prompt.encode("utf-8"))
+            proc.wait()
             with self.store.transaction():
                 rec = self.store.record(dispatch_id)
                 if rec["status"] in ("running", "cancelled") and rec.get("pid") == proc.pid:

@@ -5,11 +5,14 @@ import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 
 console.debug = () => {};
-const pane = process.argv[2] === 'pane';
-const inline = process.argv[2] === 'inline';
-const threadLaunch = process.argv[2] === 'global-thread';
-const globalOverview = !pane && !inline && !threadLaunch;
-const hasMessage = pane || inline;
+const argMode = process.argv[2] || 'global';
+const pane = argMode === 'pane';
+const paneCross = argMode === 'pane-cross-session';
+const inline = argMode === 'inline';
+const inlineSafety = argMode === 'inline-safety';
+const threadLaunch = argMode === 'global-thread';
+const globalOverview = !pane && !paneCross && !inline && !inlineSafety && !threadLaunch;
+const hasMessage = pane || paneCross || inline || inlineSafety;
 const elements = new Map();
 const log = [];
 let focused = '';
@@ -74,13 +77,22 @@ const detail = { session_key: 'session/approved-id', thread_id: thread, project_
   rounds: inline ? [olderRound, { ...round, round_number: 2 }] : [round] };
 const summary = { ...detail, rounds: undefined, updated_at:'', has_pending_approval: true, pending_dispatch_id:round.dispatch_id,
   human_summary: round.human_summary, source_conversation: round.source_conversation, latest_activity: '等待你审批' };
+const otherRound = { ...round, dispatch_id: 'other-pending-id', round_number: 1, status: 'pending_approval',
+  objective: 'Other project pending task', human_summary: 'Another conversation task', work_dir: '/web' };
+const otherDetail = { session_key: 'session/second-id', thread_id: null, project_name: 'Website project', work_dir: '/web',
+  model: 'gpt-test', sandbox: 'read-only', title: otherRound.objective, status: 'pending_approval', effort: 'high',
+  rounds: [otherRound] };
 const other = { ...summary, session_key:'session/second-id', project_name:'Website project', work_dir:'/web',
-  status:'running', has_pending_approval:false, pending_dispatch_id:null, elapsed_seconds:10 };
-const state = { fingerprint:'a', updated_at:'', pending_dispatches:[], available_models:[],
+  status: paneCross ? 'pending_approval' : 'running',
+  has_pending_approval: paneCross, pending_dispatch_id: paneCross ? otherRound.dispatch_id : null,
+  elapsed_seconds:10 };
+const state = { fingerprint:'a', updated_at:'',
+  pending_dispatches: inlineSafety || paneCross ? [{ ...otherRound, session_key: otherDetail.session_key, project_name: 'Website project', context_summary: '', gemini_model: 'Gemini', created_at: '' }] : [],
+  available_models:[],
   projects: [summary, other].map(session => ({project_name:session.project_name, work_dir:session.work_dir,
     sessions:[session], session_count:1, pending_count:Number(session.has_pending_approval),
     running_count:Number(session.status === 'running')})),
-  ...(pane ? {} : {quota}), total_sessions:2, pending_count:1, running_count:1 };
+  ...(pane ? {} : {quota}), total_sessions:2, pending_count: paneCross ? 2 : 1, running_count: paneCross ? 0 : 1 };
 let inFlight = 0;
 let dispatchInFlight = 0;
 let maximum = 0;
@@ -100,6 +112,7 @@ function tool(name, args) {
     case 'app_save_preferences': return Object.assign(prefs, args);
     case 'app_list_state': return state;
     case 'app_get_session':
+      if (args.session_key === otherDetail.session_key || args.session_key === otherRound.dispatch_id) return otherDetail;
       assert.ok([detail.session_key, round.dispatch_id, thread].includes(args.session_key));
       return detail;
     case 'app_get_fingerprint': return {fingerprint:state.fingerprint};
@@ -108,14 +121,17 @@ function tool(name, args) {
       ...quota, source:'live_rpc', captured_at:'2026-12-03T20:01:00Z',
     };
     case 'app_approve_dispatch':
-      for (const r of detail.rounds) if (r.dispatch_id === args.dispatch_id) { r.status = 'running'; r.pid = 123; }
-      round.status = 'running'; round.pid = 123; return {status:'running'};
+      for (const r of [...detail.rounds, ...otherDetail.rounds]) if (r.dispatch_id === args.dispatch_id) { r.status = 'running'; r.pid = 123; }
+      if (args.dispatch_id === round.dispatch_id) { round.status = 'running'; round.pid = 123; }
+      return {status:'running'};
     case 'app_cancel_dispatch':
-      for (const r of detail.rounds) if (r.dispatch_id === args.dispatch_id) { r.status = 'cancelled'; }
-      round.status = 'cancelled'; return {status:'cancelled'};
+      for (const r of [...detail.rounds, ...otherDetail.rounds]) if (r.dispatch_id === args.dispatch_id) { r.status = 'cancelled'; }
+      if (args.dispatch_id === round.dispatch_id) round.status = 'cancelled';
+      return {status:'cancelled'};
     case 'app_reject_dispatch':
-      for (const r of detail.rounds) if (r.dispatch_id === args.dispatch_id) { r.status = 'rejected'; }
-      round.status = 'rejected'; return {status:'rejected'};
+      for (const r of [...detail.rounds, ...otherDetail.rounds]) if (r.dispatch_id === args.dispatch_id) { r.status = 'rejected'; }
+      if (args.dispatch_id === round.dispatch_id) round.status = 'rejected';
+      return {status:'rejected'};
     default: assert.fail('Unexpected tool ' + name);
   }
 }
@@ -134,14 +150,17 @@ window.parent = { postMessage: req => {
     if (isDispatchCall) maximum = Math.max(maximum, ++dispatchInFlight);
     if (name === 'app_get_preferences') {
       // Host result arrives before preference loading finishes.
-      if (inline) {
+      if (inlineSafety) {
+        // Proposal input arrives without tool-result yet; must stay loading and never show other pending dispatches.
+        notify('ui/notifications/tool-input', {arguments:{objective:round.objective, prompt:round.prompt, work_dir:round.work_dir}});
+      } else if (inline) {
         notify('ui/notifications/tool-input', {arguments:{objective:round.objective, prompt:round.prompt, work_dir:round.work_dir}});
         notify('ui/notifications/tool-result', {content:[], structuredContent:{
           dispatch_id:round.dispatch_id, session_key:detail.session_key, status:'pending_approval',
           surface:'inline_approval', selected_dispatch_id:round.dispatch_id, selected_session_key:detail.session_key,
         }});
       } else {
-        const args = pane ? {dispatch_id:round.dispatch_id} : threadLaunch ? {thread_id:thread} : {};
+        const args = (pane || paneCross) ? {dispatch_id:round.dispatch_id} : threadLaunch ? {thread_id:thread} : {};
         notify('ui/notifications/tool-input', {arguments:args});
         notify('ui/notifications/tool-result', {content:[], structuredContent:{
           selected_dispatch_id:args.dispatch_id, selected_thread_id:args.thread_id,
@@ -172,14 +191,47 @@ const html = readFileSync(new URL('../ui/app.html', import.meta.url),'utf8');
 const js = html.match(/<script type="module">([\s\S]*?)<\/script>/)[1];
 await import('data:text/javascript;base64,' + Buffer.from(js).toString('base64'));
 assert.equal(document.documentElement.dataset.theme,'dark');
-assert.equal(document.documentElement.dataset.surface, inline ? 'inline' : hasMessage ? 'pane' : 'global');
+assert.equal(document.documentElement.dataset.surface, (inline || inlineSafety) ? 'inline' : hasMessage ? 'pane' : 'global');
 assert.equal(document.documentElement.style['--color-text-primary'],'#fff');
 const timeline = element('.cm-timeline-inner');
 const mode = name => element(`[data-view="${name}"]`).attributes.get('aria-selected');
+
+if (inlineSafety) {
+  assert.equal(timers.has(300_000), false, 'Inline card must not schedule 5-minute quota refreshes');
+  assert.doesNotMatch(timeline.innerHTML, /cm-approval-card/);
+  assert.doesNotMatch(timeline.innerHTML, /other-pending-id/);
+  assert.match(timeline.innerHTML, /正在生成待审批派单/);
+  click('quota-pill');
+  assert.equal(mode('detail'), 'true', 'Inline quota pill must not navigate to overview');
+  notify('ui/notifications/tool-result', {isError: true, content: [{type:'text', text:'Cross-dir rejected'}]});
+  await until(() => timeline.innerHTML.includes('Cross-dir rejected'));
+  assert.doesNotMatch(timeline.innerHTML, /cm-approval-card/);
+  notify('ui/notifications/tool-cancelled', {reason: 'User aborted'});
+  await until(() => timeline.innerHTML.includes('User aborted'));
+  assert.doesNotMatch(timeline.innerHTML, /cm-approval-card/);
+  assert.equal(calls('app_approve_dispatch').length, 0);
+  process.exit(0);
+}
+
+if (paneCross) {
+  await until(() => timeline.innerHTML.includes('approved-id'));
+  click('select-session', {sessionKey: otherDetail.session_key, dispatchId: otherRound.dispatch_id});
+  await until(() => timeline.innerHTML.includes('other-pending-id'));
+  assert.match(timeline.innerHTML, /跨会话浏览模式/);
+  click('approve-dispatch', {dispatchId: otherRound.dispatch_id});
+  await until(() => calls('app_approve_dispatch').length === 1 && timeline.innerHTML.includes('cm-notice-banner'));
+  assert.equal(log.filter(r => r.method === 'ui/message').length, 0, 'Cross-session approval must not message host chat');
+  assert.match(timeline.innerHTML, /复制回执给 Gemini/);
+  process.exit(0);
+}
+
 assert.equal(calls('app_get_quota').length, pane ? 1 : 0);
 assert.equal(mode(globalOverview ? 'overview' : 'detail'), 'true');
 if (inline) {
+  assert.equal(timers.has(300_000), false, 'Inline card must not schedule quota refresh timer');
   assert.doesNotMatch(timeline.innerHTML, /Earlier completed round/);
+  click('quota-pill');
+  assert.equal(mode('detail'), 'true');
 }
 if (globalOverview) {
   assert.equal(focused, '');
@@ -284,5 +336,8 @@ if (hasMessage) assert.match(log.filter(r=>r.method==='ui/message').at(-1).param
 else {
   assert.equal(log.filter(r=>r.method==='ui/message').length,0);
   assert.match(timeline.innerHTML, /cm-notice-banner/);
+}
+if (inline) {
+  assert.equal(timers.has(800), false, 'Terminal inline card must stop 800ms polling');
 }
 assert.equal(maximum,1);

@@ -396,21 +396,44 @@ class HistoricalTests(unittest.TestCase):
                     payload=dict(role="user", content=[dict(type="input_text", text=text)]),
                 )
 
+            def assistant(text):
+                return dict(
+                    type="response_item",
+                    payload=dict(role="assistant", content=[dict(type="output_text", text=text)]),
+                )
+
             write_lines(
                 folder / f"rollout-first-{THREAD}.jsonl",
                 [
                     meta,
                     user("<environment_context>secret setup</environment_context>"),
                     user("round one"),
+                    assistant("reply one"),
+                    user("nearby personal turn"),
+                    assistant("unrelated personal reply"),
                     user("round two"),
+                    assistant("reply two"),
                 ],
             )
             foreign = folder / f"rollout-other-{FOREIGN}.jsonl"
             write_lines(foreign, [user("private other conversation")])
             history = store.log_dir / "codex-reply-20261203-010001.events.jsonl"
-            write_lines(history, [dict(type="thread.started", thread_id=THREAD), {"type": "turn.completed"}])
+            write_lines(
+                history,
+                [
+                    dict(type="thread.started", thread_id=THREAD),
+                    dict(type="item.completed", item=dict(type="agent_message", id="m1", text="reply one")),
+                    {"type": "turn.completed"},
+                ],
+            )
             second = store.log_dir / "codex-reply-20261203-020001.events.jsonl"
-            write_lines(second, [dict(type="thread.started", thread_id=THREAD)])
+            write_lines(
+                second,
+                [
+                    dict(type="thread.started", thread_id=THREAD),
+                    dict(type="item.completed", item=dict(type="agent_message", id="m2", text="reply two")),
+                ],
+            )
             with second.open("ab") as f:
                 f.write(b'{"type":"turn.fa')
             (store.log_dir / "codex-reply-empty.events.jsonl").touch()
@@ -427,6 +450,7 @@ class HistoricalTests(unittest.TestCase):
                     [(r["round_number"], r["prompt"]) for r in detail["rounds"]],
                     [(1, "round one"), (2, "round two")],
                 )
+                self.assertNotIn("nearby personal turn", json.dumps(detail))
                 fingerprint = store.fingerprint()
                 self.assertEqual(parse.call_count, 2)
                 with second.open("ab") as f:
@@ -466,6 +490,27 @@ class HistoricalTests(unittest.TestCase):
             detail = store.detail(THREAD)
             self.assertEqual(detail["rounds"][0]["prompt"], "actual bridge prompt")
             self.assertNotIn("personal", json.dumps(detail))
+            # Ambiguous identical replies (personal + bridge both answering "ok") must not guess.
+            ambiguous = Path(tmp) / "ambig"
+            store2 = Store(ambiguous / "logs", ambiguous / "sessions")
+            transcript2 = []
+            for prompt, reply in [("secret personal", "ok"), ("bridge task", "ok")]:
+                for role, text in (("user", prompt), ("assistant", reply)):
+                    transcript2.append(
+                        dict(type="response_item", payload=dict(role=role, content=[dict(text=text)]))
+                    )
+            write_lines(store2.sessions_dir / f"rollout-ambig-{THREAD}.jsonl", transcript2)
+            write_lines(
+                store2.log_dir / "codex-reply-ambig.events.jsonl",
+                [
+                    dict(type="thread.started", thread_id=THREAD),
+                    dict(type="item.completed", item=dict(type="agent_message", id="m", text="ok")),
+                    dict(type="turn.completed"),
+                ],
+            )
+            detail2 = store2.detail(THREAD)
+            self.assertEqual(detail2["rounds"][0]["prompt"], "")
+            self.assertNotIn("secret personal", json.dumps(detail2))
 
     def test_input_validation_and_bounded_detail(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -516,6 +561,7 @@ class HistoricalTests(unittest.TestCase):
                         ),
                     )
                 )
+            rows.append(dict(type="item.completed", item=dict(type="agent_message", id="msg", text="big reply")))
             rows.append(dict(type="turn.completed", usage={}))
             ep = store.log_dir / "codex-reply-big.events.jsonl"
             write_lines(ep, rows)
@@ -526,11 +572,30 @@ class HistoricalTests(unittest.TestCase):
             self.assertEqual(r["command_count"], 140)
             self.assertLess(len(r["steps"]), 140)
             self.assertLessEqual(len(r["final_reply"].encode()), REPLY_LIMIT)
+            self.assertTrue(r["final_reply_truncated"])
             for step in r["steps"]:
                 if step["kind"] == "command":
                     self.assertTrue(step["output_truncated"])
                     self.assertLessEqual(len(step["output"].encode()), OUTPUT_LIMIT)
             prompt = "多行\n" * 50000
+            # Unknown original work_dir must be rejected for resume.
+            with self.assertRaises(ValueError):
+                store.propose(**(props | dict(prompt=prompt, resume_session_id=THREAD)))
+            # Once the original work_dir is verified via matching rollout, same-dir resume succeeds.
+            write_lines(
+                store.sessions_dir / f"rollout-big-{THREAD}.jsonl",
+                [
+                    dict(
+                        type="turn_context",
+                        payload=dict(
+                            cwd=str(Path(tmp).resolve()), effort="high", model="m", sandbox_policy={"type": "read-only"}
+                        ),
+                    ),
+                    dict(type="response_item", payload=dict(role="user", content=[dict(text="initial")])),
+                    dict(type="response_item", payload=dict(role="assistant", content=[dict(text="big reply")])),
+                ],
+            )
+            store._index = None
             rec = store.propose(**(props | dict(prompt=prompt, resume_session_id=THREAD)))
             detail = store.detail(rec["dispatch_id"])
             self.assertLess(wire_size(detail), 500_000)
@@ -1029,19 +1094,43 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
             blocked = await client.call_tool("app_approve_dispatch", {"dispatch_id": ok["dispatch_id"]})
             self.assertTrue(blocked.isError)
             self.assertIn(str(dir_a), blocked.content[0].text)
+            # Unknown-origin historical thread must be rejected at both propose and approve gates.
+            orphan_tid = "01234567-1234-7123-8123-0123456789cd"
+            write_lines(
+                self.store.log_dir / "codex-reply-orphan.events.jsonl",
+                [dict(type="thread.started", thread_id=orphan_tid), dict(type="turn.completed")],
+            )
+            orphan_bad = await client.call_tool(
+                "propose_codex_dispatch",
+                self.prompt | dict(work_dir=str(dir_b), resume_session_id=orphan_tid),
+            )
+            self.assertTrue(orphan_bad.isError)
+            self.assertIn("could not be verified", orphan_bad.content[0].text)
+            # Even if a pending record manually references orphan_tid with dir_b, approve must NOT treat
+            # that pending record as verified origin evidence.
+            fake = await self.call(client, "propose_codex_dispatch", self.prompt | dict(work_dir=str(dir_b)))
+            with self.store.transaction():
+                rec = self.store.record(fake["dispatch_id"])
+                rec["resume_session_id"] = orphan_tid
+                self.store.write_record(rec)
+            orphan_approve = await client.call_tool("app_approve_dispatch", {"dispatch_id": fake["dispatch_id"]})
+            self.assertTrue(orphan_approve.isError)
+            self.assertIn("could not be verified", orphan_approve.content[0].text)
 
     async def test_waiter_runs_under_system_python_39(self):
         sys_py = Path("/usr/bin/python3")
         if not sys_py.is_file():
             self.skipTest("/usr/bin/python3 unavailable")
-        # Verify Python 3.9 compatibility of ISO Z parsing and wait_dispatch.py execution.
+        # Verify Python 3.9 compatibility of arbitrary fractional precision ISO Z parsing and waiter execution.
         check = await asyncio.create_subprocess_exec(
             str(sys_py),
             "-c",
             "import sys; sys.path.insert(0, sys.argv[1]); "
             "from server import events, quota, runner, store; "
-            "assert store.seconds('2026-12-05T12:00:00Z') > 0; "
-            "assert quota._timestamp('2026-12-05T12:00:00Z') > 0",
+            "samples = ['2026-12-05T12:00:00Z', '2026-12-05T12:00:00.5Z', '2026-12-05T12:00:00.12Z', "
+            "'2026-12-05T12:00:00.1234Z', '2026-12-05T12:00:00.12345Z', '2026-12-05T12:00:00.123456789Z']; "
+            "assert all(store.seconds(s) > 0 for s in samples); "
+            "assert all(quota._timestamp(s) is not None for s in samples)",
             str(ROOT),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -1068,28 +1157,30 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(err, b"")
             self.assertEqual(proc.returncode, 124)
             self.assertEqual(json.loads(out)["status"], "pending_approval")
-            await self.call(client, "app_reject_dispatch", {"dispatch_id": ident, "reason": "ok"})
-            proc2 = await asyncio.create_subprocess_exec(
+            # Pending approval does not burn the execution timeout by default.
+            pending_wait = await asyncio.create_subprocess_exec(
                 str(sys_py),
                 str(WAITER),
                 ident,
                 "--timeout",
-                "3",
+                "0.08",
                 "--poll",
                 ".02",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=os.environ | self.env,
             )
-            out2, err2 = await asyncio.wait_for(proc2.communicate(), 5)
+            await asyncio.sleep(0.16)
+            await self.call(client, "app_reject_dispatch", {"dispatch_id": ident, "reason": "ok"})
+            out2, err2 = await asyncio.wait_for(pending_wait.communicate(), 5)
             self.assertEqual(err2, b"")
-            self.assertEqual(proc2.returncode, 0)
+            self.assertEqual(pending_wait.returncode, 0)
             self.assertEqual(json.loads(out2)["status"], "rejected")
 
 
 class BundleTests(unittest.TestCase):
     def test_sdk_host_pane_and_global(self):
-        for mode in ("pane", "global", "global-thread", "inline"):
+        for mode in ("pane", "global", "global-thread", "inline", "inline-safety", "pane-cross-session"):
             with self.subTest(mode=mode):
                 proc = subprocess.run(
                     ["node", str(ROOT / "tests/ui_host.mjs"), mode],

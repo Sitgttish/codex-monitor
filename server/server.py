@@ -116,6 +116,7 @@ def create_server(store=None):
         )
         ident = rec["dispatch_id"]
         session_key = store.index()["aliases"][ident]
+        waiter_path = ROOT / "bin/wait_dispatch.py"
         return result(
             dict(
                 dispatch_id=ident,
@@ -125,11 +126,10 @@ def create_server(store=None):
                 selected_dispatch_id=ident,
                 selected_session_key=session_key,
             ),
-            f'Proposal {ident} is pending_approval and rendered as an inline approval card in chat. '
-            f'You may also call open_codex_monitor(dispatch_id="{ident}") to sync the right pane, '
-            f'and immediately launch `python3 ~/.gemini/config/plugins/codex-monitor/bin/wait_dispatch.py {ident}` '
-            "as a background task (WaitMsBeforeAsync: 500) so this conversation is automatically notified "
-            "whether the user approves/rejects inline, in the side/global pane, or via WeChat.",
+            f"Proposal {ident} is pending_approval and rendered as an inline approval card in chat. "
+            "End this turn immediately without extra trailing tool calls so the inline card stays expanded "
+            "and visible to the user. Once the user approves (or if you need background watching from global/WeChat), "
+            f"run `python3 {waiter_path} {ident}` as a background task.",
         )
 
     @mcp.tool(title="Get Codex Dispatch Result")
@@ -142,11 +142,16 @@ def create_server(store=None):
         data = pick(
             rec,
             """dispatch_id status thread_id work_dir model effort sandbox fast_mode output_file events_file
-                    command_count web_search_count file_change_count usage reject_reason error_message exit_code""".split(),
+                    command_count web_search_count file_change_count usage final_reply_truncated reject_reason error_message exit_code""".split(),
         )
         header = json.dumps(data, ensure_ascii=False)
         data["final_reply"] = rec["final_reply"]
-        return result(data, header + "\n\n" + data["final_reply"])
+        notice = (
+            f"\n[NOTE: final_reply preview is truncated at 40 KiB; read the full report at {data['output_file']}.]\n"
+            if data.get("final_reply_truncated") and data.get("output_file")
+            else "\n"
+        )
+        return result(data, header + notice + "\n" + data["final_reply"])
 
     @mcp.tool(title="List Codex Dispatches")
     def list_codex_dispatches(limit: int = 20) -> types.CallToolResult:
