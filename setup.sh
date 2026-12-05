@@ -30,7 +30,14 @@ canonical_path() {
 
 is_codex_monitor_dir() {
   local dir="$1"
-  [[ -f "${dir}/plugin.json" ]] && grep -Eq '"name"[[:space:]]*:[[:space:]]*"codex-monitor"' "${dir}/plugin.json"
+  [[ -f "${dir}/plugin.json" && ! -L "${dir}/plugin.json" ]] || return 1
+  python3 -c 'import json,sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        data = json.load(f)
+    sys.exit(0 if isinstance(data, dict) and data.get("name") == "codex-monitor" else 1)
+except Exception:
+    sys.exit(1)' "${dir}/plugin.json"
 }
 
 usage() {
@@ -84,12 +91,16 @@ else
   INSTALL_DIR="$(canonical_path "$DEFAULT_TARGET")"
 fi
 
-OWNED_ITEMS=(plugin.json mcp_config.json requirements.txt setup.sh README.md LICENSE assets bin server ui skills)
+OWNED_ITEMS=(plugin.json mcp_config.json hooks.json requirements.txt setup.sh README.md LICENSE assets bin rules server ui skills)
 
-# 如需复制到目标目录，仅同步插件自有文件，严禁对未知非空目录执行整目录 --delete
+# 如需复制到目标目录，仅复制插件自有文件并通过清单精确清理过期旧文件（绝不触碰用户自有文件或软链子目录）
 if [[ "$INSTALL_DIR" != "$SCRIPT_DIR" ]]; then
   if [[ -e "$INSTALL_DIR" && ! -d "$INSTALL_DIR" ]]; then
     echo "错误：目标路径不是目录：${INSTALL_DIR}" >&2
+    exit 1
+  fi
+  if [[ -L "$INSTALL_DIR" ]]; then
+    echo "错误：拒绝写入软链接目标目录：${INSTALL_DIR}" >&2
     exit 1
   fi
   if [[ -d "$INSTALL_DIR" && -n "$(ls -A "$INSTALL_DIR" 2>/dev/null || true)" ]] && ! is_codex_monitor_dir "$INSTALL_DIR"; then
@@ -99,28 +110,72 @@ if [[ "$INSTALL_DIR" != "$SCRIPT_DIR" ]]; then
   fi
   echo "==> 正在安装插件文件到: ${INSTALL_DIR}"
   mkdir -p "$INSTALL_DIR"
-  for item in "${OWNED_ITEMS[@]}"; do
-    if [[ -d "${SCRIPT_DIR}/${item}" ]]; then
-      mkdir -p "${INSTALL_DIR}/${item}"
-      if command -v rsync >/dev/null 2>&1; then
-        rsync -a --delete \
-          --exclude '__pycache__/' \
-          --exclude '.DS_Store' \
-          "${SCRIPT_DIR}/${item}/" "${INSTALL_DIR}/${item}/"
-      else
-        rm -rf "${INSTALL_DIR:?}/${item}"
-        cp -R "${SCRIPT_DIR}/${item}" "${INSTALL_DIR}/${item}"
-        find "${INSTALL_DIR}/${item}" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
-      fi
-    elif [[ -f "${SCRIPT_DIR}/${item}" ]]; then
-      cp "${SCRIPT_DIR}/${item}" "${INSTALL_DIR}/${item}"
-    fi
-  done
+  python3 - "$SCRIPT_DIR" "$INSTALL_DIR" "${OWNED_ITEMS[@]}" <<'PYEOF'
+import os, shutil, sys
+from pathlib import Path
+
+src_root = Path(sys.argv[1]).resolve()
+dst_root = Path(sys.argv[2]).resolve()
+owned = sys.argv[3:]
+manifest_path = dst_root / ".codex-monitor-manifest"
+
+def ensure_no_symlink_components(base: Path, rel: Path):
+    cur = base
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise SystemExit(f"错误：拒绝写入软链接路径：{cur}")
+
+new_files = set()
+for item in owned:
+    src = src_root / item
+    if not src.exists():
+        continue
+    if src.is_file():
+        rel = Path(item)
+        ensure_no_symlink_components(dst_root, rel)
+        dst = dst_root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        new_files.add(rel.as_posix())
+    elif src.is_dir():
+        ensure_no_symlink_components(dst_root, Path(item))
+        for dirpath, dirnames, filenames in os.walk(src):
+            dirnames[:] = [d for d in dirnames if d not in ("__pycache__", "node_modules", ".git")]
+            for fname in filenames:
+                if fname == ".DS_Store":
+                    continue
+                fpath = Path(dirpath) / fname
+                if fpath.is_symlink():
+                    continue
+                rel = fpath.relative_to(src_root)
+                ensure_no_symlink_components(dst_root, rel)
+                dst = dst_root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(fpath, dst)
+                new_files.add(rel.as_posix())
+
+if manifest_path.is_file() and not manifest_path.is_symlink():
+    old_files = {
+        line.strip()
+        for line in manifest_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    }
+    for stale in sorted(old_files - new_files, reverse=True):
+        rel = Path(stale)
+        if rel.is_absolute() or ".." in rel.parts:
+            continue
+        target = dst_root / rel
+        if target.is_file() and not target.is_symlink():
+            target.unlink(missing_ok=True)
+
+manifest_path.write_text("\n".join(sorted(new_files)) + "\n", encoding="utf-8")
+PYEOF
 else
   echo "==> 原地初始化插件目录: ${INSTALL_DIR}"
 fi
 
-chmod +x "${INSTALL_DIR}/bin/codex-monitor-server" "${INSTALL_DIR}/bin/wait_dispatch.py"
+chmod +x "${INSTALL_DIR}/bin/codex-monitor-server" "${INSTALL_DIR}/bin/wait_dispatch.py" "${INSTALL_DIR}/bin/reaudit_stop_hook.py"
 
 # 寻找 Python 3.10+
 find_python() {

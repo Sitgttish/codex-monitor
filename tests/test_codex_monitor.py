@@ -1054,6 +1054,9 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(done["exit_code"])  # Only the original parent can obtain waitpid status.
             result = await self.call(replacement, "get_codex_dispatch_result", args)
             self.assertEqual(result["final_reply"], "verified mock reply")
+            raw_res = await replacement.call_tool("get_codex_dispatch_result", args)
+            self.assertIn("[WORKFLOW HINT:", raw_res.content[0].text)
+            self.assertIn(f"thread_id={THREAD}", raw_res.content[0].text)
 
     async def test_cross_directory_resume_is_rejected(self):
         dir_a = (self.base / "project-a").resolve()
@@ -1199,6 +1202,171 @@ class BundleTests(unittest.TestCase):
         self.assertNotIn("/*__INLINE_", html)
         self.assertIn("app_approve_dispatch", html)
         self.assertIn("com.google.antigravity/toggle-aux-pane", html)
+
+
+class ReauditGuardTests(unittest.TestCase):
+    def _run_hook(self, payload, *, python_bin=None):
+        exe = str(python_bin or sys.executable)
+        proc = subprocess.run(
+            [exe, str(ROOT / "bin/reaudit_stop_hook.py")],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        return json.loads(proc.stdout)
+
+    def _write_transcript(self, rows):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "transcript.jsonl"
+        write_lines(path, rows)
+        return path
+
+    def test_plugin_rule_and_hooks_manifest_valid(self):
+        hooks = json.loads((ROOT / "hooks.json").read_text(encoding="utf-8"))
+        self.assertIn("codex-reaudit-guard", hooks)
+        stop_handlers = hooks["codex-reaudit-guard"]["Stop"]
+        self.assertTrue(any("reaudit_stop_hook.py" in h.get("command", "") for h in stop_handlers))
+        rule = (ROOT / "rules/AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("Post-Audit Closure", rule)
+        self.assertIn("Ask First, Then Pop Card", rule)
+
+    def test_stop_hook_catches_forgotten_reaudit_and_passes_clean_cases(self):
+        base_steps = [
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "让 Codex 审一下代码"},
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {
+                        "name": "call_mcp_tool",
+                        "args": {"ServerName": '"codex-monitor_monitor"', "ToolName": '"get_codex_dispatch_result"'},
+                    }
+                ],
+            },
+            {"step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "把问题都修掉吧"},
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "edit_file", "args": {"Path": '"/repo/server/server.py"'}}],
+            },
+        ]
+        # 1. Forgotten re-audit (even though closing text mentions "Codex" in past tense) -> must trigger continue.
+        t1 = self._write_transcript(
+            base_steps + [{"step_index": 4, "type": "PLANNER_RESPONSE", "content": "已按 Codex 第一轮意见修完 server.py，单测全绿！"}]
+        )
+        out1 = self._run_hook(
+            {"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t1)}
+        )
+        self.assertEqual(out1.get("decision"), "continue")
+        self.assertIn("server.py", out1.get("reason", ""))
+
+        # System Python 3.9 compatibility smoke check on macOS.
+        sys_py = Path("/usr/bin/python3")
+        if sys_py.is_file():
+            out_py39 = self._run_hook(
+                {"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t1)},
+                python_bin=sys_py,
+            )
+            self.assertEqual(out_py39.get("decision"), "continue")
+
+        # 2. Already asked Option B question -> silent pass.
+        t2 = self._write_transcript(
+            base_steps
+            + [{"step_index": 4, "type": "PLANNER_RESPONSE", "content": "已修完并跑绿测试。**是否挂单给 Codex 做二轮复审？** 你回一声「挂吧」我立刻弹审批卡。"}]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t2)}),
+            {},
+        )
+
+        # 3. Anti-loop: continuationActive=True -> silent pass.
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": True, "transcriptPath": str(t1)}),
+            {},
+        )
+
+        # 4. Background task still running or non-normal termination -> silent pass.
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": False, "continuationActive": False, "transcriptPath": str(t1)}),
+            {},
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "USER_CANCELED", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t1)}),
+            {},
+        )
+
+        # 5. User opted out -> silent pass.
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": True,
+                    "continuationActive": False,
+                    "lastUserInput": "改完直接收工，这次不用找 Codex 复审",
+                    "transcriptPath": str(t1),
+                }
+            ),
+            {},
+        )
+
+        # 6. Only edited handoff/markdown doc -> silent pass.
+        t_doc = self._write_transcript(
+            base_steps[:3]
+            + [
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": '"/Users/x/AI_Workspace/_Handoffs/multi-agent.md"'}}]},
+                {"step_index": 4, "type": "PLANNER_RESPONSE", "content": "已更新交接文档。"},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_doc)}),
+            {},
+        )
+
+        # 7. Already proposed follow-up dispatch after edit -> silent pass.
+        t_proposed = self._write_transcript(
+            base_steps
+            + [
+                {
+                    "step_index": 4,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{"name": "call_mcp_tool", "args": {"ToolName": '"propose_codex_dispatch"'}}],
+                    "content": "已挂出审批卡。",
+                }
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_proposed)}),
+            {},
+        )
+
+        # 8. Unrelated later turn with no edits -> silent pass.
+        t_later = self._write_transcript(
+            base_steps
+            + [
+                {"step_index": 4, "type": "PLANNER_RESPONSE", "content": "已改完。"},
+                {"step_index": 5, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "明天天气怎么样？"},
+                {"step_index": 6, "type": "PLANNER_RESPONSE", "content": "晴天。"},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_later)}),
+            {},
+        )
+
+        # 9. Dots anti-recursion session -> silent pass.
+        t_dots = self._write_transcript(
+            [{"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "source: dots\nfix bug"}]
+            + base_steps[1:]
+            + [{"step_index": 4, "type": "PLANNER_RESPONSE", "content": "已修复。"}]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_dots)}),
+            {},
+        )
 
 
 if __name__ == "__main__":

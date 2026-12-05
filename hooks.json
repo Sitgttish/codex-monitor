@@ -1,0 +1,11 @@
+{
+  "codex-reaudit-guard": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./bin/reaudit_stop_hook.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

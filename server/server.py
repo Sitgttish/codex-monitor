@@ -151,7 +151,22 @@ def create_server(store=None):
             if data.get("final_reply_truncated") and data.get("output_file")
             else "\n"
         )
-        return result(data, header + notice + "\n" + data["final_reply"])
+        followup_hint = ""
+        if data.get("status") == "completed":
+            tid = data.get("thread_id") or ""
+            wdir = data.get("work_dir") or ""
+            resume_note = (
+                f"resuming thread_id={tid} if still in work_dir={wdir}"
+                if tid and wdir
+                else "starting a fresh thread if needed"
+            )
+            followup_hint = (
+                f"\n\n[WORKFLOW HINT: If you subsequently make substantive code/config edits based on this Codex "
+                f"result, once local tests pass, proactively ask the user in one concise closing line whether to "
+                f"pop a follow-up read-only Codex verification card ({resume_note}). Skip if changes are purely "
+                f"cosmetic/docs, if this round already converged with 0 blockers, or if the user opted out.]"
+            )
+        return result(data, header + notice + "\n" + data["final_reply"] + followup_hint)
 
     @mcp.tool(title="List Codex Dispatches")
     def list_codex_dispatches(limit: int = 20) -> types.CallToolResult:
