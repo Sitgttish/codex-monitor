@@ -3,22 +3,23 @@
 
 Tier 1 (post-audit closure):
   After reading a confirmed `status == "completed"` result from Codex Monitor's
-  `get_codex_dispatch_result`, any confirmed substantive code/config mutation in
-  the current turn (after the latest user input / completed result / proposal)
-  triggers one gentle reminder if the current turn's final reply neither asks
-  about a follow-up verification dispatch nor explains why it is skipped.
+  `get_codex_dispatch_result` (strict server identity + matching dispatch_id),
+  any confirmed non-zero substantive code/config mutation in the current turn
+  triggers one gentle reminder if the current turn's verified final reply neither
+  asks about a follow-up verification dispatch nor explains why it is skipped.
   Tier 1 never runs line diffs.
 
 Tier 2 (first-pass audit when Codex has not been consulted or proposed yet):
   Even if the user never mentioned Codex, substantial logic code mutations in the
   current turn (>= 60 changed lines in >= 1 logic file, OR >= 3 distinct logic
   files with >= 25 total changed lines; excluding docs, handoffs, and pure CSS)
-  trigger at most ONCE per conversation (enforced via both an atomic per-
-  conversation marker and prior-turn organic offer/opt-out detection).
+  trigger strictly at most ONCE per conversation (enforced via atomic exclusive
+  `O_CREAT | O_EXCL` per-conversation claim + prior-turn audit-offer/opt-out checks).
 
 Fails open (`{}`) on any malformed boundary, missing required Stop fields,
-active continuation, running background tasks, internal timeout deadline,
-user opt-out, or Dots/AgentBridge/unattended anti-recursion origins.
+unverified truncated history/closing reply, active/unknown continuation state,
+running background tasks, internal timeout deadline, user opt-out, or structured
+Dots/AgentBridge/unattended anti-recursion envelopes.
 Compatible with macOS system Python 3.9+ using stdlib only.
 """
 
@@ -33,6 +34,7 @@ import re
 import sys
 import tempfile
 import time
+import unicodedata
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -98,17 +100,19 @@ IGNORED_SUFFIXES = frozenset(
 
 STYLE_SUFFIXES = frozenset({".css", ".scss", ".sass", ".less"})
 
+UNATTENDED_ORIGINS = frozenset({"dots", "agentbridge", "scheduled", "unattended"})
+
 TIER2_SINGLE_FILE_LINES = 60
 TIER2_MULTI_FILE_COUNT = 3
 TIER2_MULTI_FILE_LINES = 25
 
 MAX_DIFF_LINES = 4000
 MAX_JSONL_LINE_BYTES = 8 * 1024 * 1024
-MAX_STATE_MARKERS = 500
 DEFAULT_DEADLINE_SECONDS = 3.2
 
 DELTA_RESULT_RE = re.compile(r"\(\+(\d+)/-(\d+)\s+lines?\)")
-SAVED_OUTPUT_RE = re.compile(r"saved to:\s*(file://[^\s]+)")
+SAVED_OUTPUT_LINE_RE = re.compile(r"(?:^|\n)The output was large and was saved to:\s*(file://[^\s]+)")
+HEADER_KV_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*?)\s*$")
 
 NEGATED_OPT_OUT_RE = re.compile(
     r"(?:"
@@ -131,16 +135,18 @@ OPT_OUT_RE = re.compile(
 )
 
 SHORT_DECLINE_RE = re.compile(
-    r"^\s*(?:不用了?|先不用了?|算了|不了|不必了?|跳过|先跳过|不用挂了?|不用审了?|不挂了?|no\s+thanks?|nope|nah|pass|skip(?:\s+it)?|no)\s*[。.!！~～]*\s*$",
+    r"^\s*(?:不用了?|先不用了?|算了|不了|不必了?|跳过|先跳过|不用挂了?|不用审了?|不挂了?"
+    r"|no,?\s*thanks?|no,?\s*thank\s+you|no,?\s*i'?m\s+good|nope|nah|pass|skip(?:\s+it)?|no)\s*[。.!！~～]*\s*$",
     re.IGNORECASE,
 )
 
-CLOSING_OFFER_RE = re.compile(
+# Audit/review/verification offer (explicitly excludes implementation offers like "让 Codex 实现导出功能").
+AUDIT_OFFER_RE = re.compile(
     r"(?:"
-    r"(?:要不要|是否|需不需要|需要|可以|可否|想不想).{0,32}(?:codex|复审|二轮|再审|闭合核验|首轮审计|代码审计|安全审计|审批卡|挂单|挂一张|挂个单|弹卡)"
-    r"|(?:codex.{0,22}(?:复审|再审|审计|评审|复核|把关|红队|看一眼|看一下|过一遍|查一下|审一下|audit|review|check)|(?:复审|再审|首轮审计|代码审计|安全审计|闭合核验|审批卡|挂单|挂一张|弹卡).{0,22}codex).{0,28}[？?]"
+    r"(?:要不要|是否|需不需要|需要|可以|可否|想不想).{0,32}(?:复审|二轮|再审|闭合核验|首轮审计|代码审计|安全审计|红队评审|审批卡|挂一张.{0,12}(?:复审|审计|核验|评审)|codex.{0,16}(?:复审|再审|审计|评审|复核|把关|红队|看一眼|看一下|过一遍|查一下|审一下|核验))"
+    r"|(?:codex.{0,22}(?:复审|再审|审计|评审|复核|把关|红队|看一眼|看一下|过一遍|查一下|审一下|核验|audit|review|check|look)|(?:复审|再审|首轮审计|代码审计|安全审计|闭合核验|审批卡|挂单|挂一张|弹卡).{0,22}codex).{0,28}[？?]"
     r"|(?:挂一张|挂个单|挂单|弹卡|审批卡).{0,24}(?:复审|审计|核验|评审).{0,16}[？?]"
-    r"|\b(?:would\s+you\s+like|do\s+you\s+want|want\s+me\s+to|shall\s+i|should\s+i|whether\s+to|like\s+me\s+to)\b.{0,48}\b(?:codex|re-?audit|first-?pass\s+audit|verification\s+(?:card|dispatch|audit))\b"
+    r"|\b(?:would\s+you\s+like|do\s+you\s+want|want\s+me\s+to|want\s+codex\s+to|shall\s+i|should\s+i|should\s+codex|whether\s+to|like\s+me\s+to)\b.{0,48}\b(?:re-?audit|first-?pass\s+audit|audit|review|check|verify|verification\s+(?:card|dispatch|audit)|take\s+(?:a|another)\s+look|look\s+(?:over|at))\b"
     r"|\b(?:codex\s+(?:audit|re-?audit|review|verification|check)|re-?audit|first-?pass\s+audit)\b.{0,32}\?"
     r")",
     re.IGNORECASE | re.DOTALL,
@@ -149,23 +155,7 @@ CLOSING_OFFER_RE = re.compile(
 CLOSING_SKIP_RE = re.compile(
     r"(?:"
     r"(?:无需|不用|不必|跳过|省略|不再|免去|不需要).{0,16}(?:复审|二轮|再审|首轮审计|代码审计|安全审计|codex|派单|挂单)"
-    r"|\b(?:no\s+(?:need\s+for\s+)?(?:a\s+)?(?:codex\s+)?(?:re-?audit|audit|follow-?up\s+audit)|(?:codex\s+)?(?:re-?audit|audit)\s+is\s+(?:not\s+needed|unnecessary)|skipping\s+(?:the\s+)?(?:codex\s+)?(?:re-?audit|audit))\b"
-    r")",
-    re.IGNORECASE,
-)
-
-UNATTENDED_ORIGIN_RE = re.compile(
-    r"(?:"
-    r"(?:^|\n)\s*(?:source|origin)\s*:\s*(?:dots|agentbridge|scheduled|unattended)\b"
-    r'|"(?:source|origin)"\s*:\s*"(?:dots|agentbridge|scheduled|unattended)"'
-    r")",
-    re.IGNORECASE,
-)
-
-EXPLICIT_ESCALATION_RE = re.compile(
-    r"(?:"
-    r"(?:^|\n)\s*allow_codex_escalation\s*:\s*true\b"
-    r'|"allow_codex_escalation"\s*:\s*true\b'
+    r"|\b(?:no\s+(?:need\s+for\s+)?(?:a\s+)?(?:codex\s+)?(?:re-?audit|audit|follow-?up\s+audit)|(?:codex\s+)?(?:re-?audit|audit)\s+is\s+(?:not\s+needed|unnecessary)|skip(?:ping)?\s+(?:the\s+|a\s+)?(?:codex\s+)?(?:re-?audit|audit)(?:\s+this\s+time)?)\b"
     r")",
     re.IGNORECASE,
 )
@@ -180,20 +170,13 @@ def _deadline() -> float:
     return time.monotonic() + max(0.2, secs)
 
 
-def _unquote_compact(value: Any) -> str:
-    if value is None:
-        return ""
-    if not isinstance(value, str):
-        return str(value)
-    text = value.strip()
-    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
-        try:
-            decoded = json.loads(text)
-            if isinstance(decoded, str):
-                return decoded
-        except Exception:
-            pass
-    return text
+def _normalize_quotes(text: str) -> str:
+    return (
+        text.replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+    )
 
 
 def _decode_compact_str(value: Any, *, from_full: bool) -> str | None:
@@ -216,6 +199,14 @@ def _decode_compact_str(value: Any, *, from_full: bool) -> str | None:
     return value
 
 
+def _decode_bool(value: Any, *, from_full: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return False
+
+
 def _decode_batch_edits(value: Any, *, from_full: bool) -> list[dict[str, Any]] | None:
     if isinstance(value, list):
         return [item for item in value if isinstance(item, dict)]
@@ -231,6 +222,30 @@ def _decode_batch_edits(value: Any, *, from_full: bool) -> list[dict[str, Any]] 
     return None
 
 
+def _decode_args_dict(value: Any, *, from_full: bool) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        s = value.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                return {}
+        if not from_full and s.startswith('"') and s.endswith('"'):
+            try:
+                inner = json.loads(s)
+                if isinstance(inner, str):
+                    parsed = json.loads(inner)
+                    if isinstance(parsed, dict):
+                        return parsed
+            except Exception:
+                return {}
+    return {}
+
+
 def _normalize_path(raw_path: str, base_dir: str) -> str:
     if not raw_path:
         return ""
@@ -244,7 +259,7 @@ def _normalize_path(raw_path: str, base_dir: str) -> str:
     return posixpath.normpath(norm)
 
 
-def _is_substantive_code_path(norm_path: str, *, exclude_styles: bool = False) -> bool:
+def _is_substantive_code_path(norm_path: str, *, exclude_styles: bool = True) -> bool:
     if not norm_path:
         return False
     lower = norm_path.lower()
@@ -271,10 +286,8 @@ def _normalize_monitor_tool(tc: dict[str, Any], *, from_full: bool) -> tuple[str
     if not isinstance(args, dict):
         args = {}
     if name == "call_mcp_tool":
-        server_val = args.get("ServerName")
-        tool_val = args.get("ToolName")
-        server = str(server_val) if from_full and isinstance(server_val, str) else _unquote_compact(server_val)
-        tool = str(tool_val) if from_full and isinstance(tool_val, str) else _unquote_compact(tool_val)
+        server = _decode_compact_str(args.get("ServerName"), from_full=from_full) or ""
+        tool = _decode_compact_str(args.get("ToolName"), from_full=from_full) or ""
         if server in MONITOR_SERVER_NAMES and tool in ("get_codex_dispatch_result", "propose_codex_dispatch"):
             return (tool, args)
         return ("other_mcp", args)
@@ -282,16 +295,32 @@ def _normalize_monitor_tool(tc: dict[str, Any], *, from_full: bool) -> tuple[str
         return ("get_codex_dispatch_result", args)
     if name in EAGER_PROPOSE_TOOLS:
         return ("propose_codex_dispatch", args)
+    # Reject bare unnamespaced get_codex_dispatch_result / propose_codex_dispatch without server identity.
+    if name in ("get_codex_dispatch_result", "propose_codex_dispatch"):
+        return ("unqualified_codex_tool", args)
     return (name, args)
 
 
-def _extract_edit_path(tool_name: str, args: dict[str, Any], *, from_full: bool) -> str:
+def _extract_requested_dispatch_id(tc: dict[str, Any], *, from_full: bool) -> str:
+    args = tc.get("args")
+    if not isinstance(args, dict):
+        return ""
+    if "dispatch_id" in args:
+        return _decode_compact_str(args.get("dispatch_id"), from_full=from_full) or ""
+    if "Arguments" in args:
+        nested = _decode_args_dict(args.get("Arguments"), from_full=from_full)
+        val = nested.get("dispatch_id")
+        return str(val) if isinstance(val, str) else ""
+    return ""
+
+
+def _extract_edit_path(tool_name: str, args: dict[str, Any], *, from_full: bool) -> str | None:
+    """Return complete decoded path, '' if not an edit tool, or None if path preview is truncated."""
     if tool_name not in EDIT_TOOLS:
         return ""
     for key in ("Path", "TargetFile", "AbsolutePath", "path", "target_file"):
-        if key in args and args[key]:
-            raw = args[key]
-            return raw if from_full and isinstance(raw, str) else _unquote_compact(raw)
+        if key in args and args[key] is not None:
+            return _decode_compact_str(args[key], from_full=from_full)
     return ""
 
 
@@ -304,15 +333,36 @@ def _bounded_diff_lines(old_text: str, new_text: str) -> int:
         return len(new_lines)
     if not new_lines:
         return len(old_lines)
-    if len(old_lines) + len(new_lines) <= MAX_DIFF_LINES:
-        sm = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+
+    # Trim identical prefix and suffix lines first: handles repetitive files accurately and fast.
+    start = 0
+    min_len = min(len(old_lines), len(new_lines))
+    while start < min_len and old_lines[start] == new_lines[start]:
+        start += 1
+    old_end = len(old_lines)
+    new_end = len(new_lines)
+    while old_end > start and new_end > start and old_lines[old_end - 1] == new_lines[new_end - 1]:
+        old_end -= 1
+        new_end -= 1
+
+    old_mid = old_lines[start:old_end]
+    new_mid = new_lines[start:new_end]
+    if not old_mid:
+        return len(new_mid)
+    if not new_mid:
+        return len(old_mid)
+
+    if len(old_mid) + len(new_mid) <= MAX_DIFF_LINES:
+        sm = difflib.SequenceMatcher(None, old_mid, new_mid, autojunk=False)
         return sum(max(i2 - i1, j2 - j1) for tag, i1, i2, j1, j2 in sm.get_opcodes() if tag != "equal")
-    # Fast O(N) multiset fallback for very large files; never exceeds timeout.
-    c_old = Counter(old_lines)
-    c_new = Counter(new_lines)
-    added = sum((c_new - c_old).values())
-    removed = sum((c_old - c_new).values())
-    return max(added, removed)
+
+    # Fast O(N) fallback for huge middle regions: multiset diff, or positional diff on pure reorders.
+    c_old = Counter(old_mid)
+    c_new = Counter(new_mid)
+    multiset_diff = max(sum((c_new - c_old).values()), sum((c_old - c_new).values()))
+    if multiset_diff > 0:
+        return multiset_diff
+    return sum(1 for a, b in zip(old_mid, new_mid) if a != b) + abs(len(old_mid) - len(new_mid))
 
 
 def _parse_reported_delta(result_content: str) -> int | None:
@@ -324,12 +374,49 @@ def _parse_reported_delta(result_content: str) -> int | None:
     return max(int(m.group(1)), int(m.group(2)))
 
 
-def _estimate_changed_lines(
-    tool_name: str, args: dict[str, Any], result_content: str, *, from_full: bool
-) -> int | None:
+def _is_known_zero_edit(tool_name: str, args: dict[str, Any], result_content: str, *, from_full: bool) -> bool:
     reported = _parse_reported_delta(result_content)
     if reported is not None:
-        return reported
+        return reported == 0
+    if tool_name in ("edit_file", "replace_file_content", "multi_replace_file_content"):
+        raw_batch = args.get("Edits") if "Edits" in args else (args.get("ReplacementChunks") if "ReplacementChunks" in args else args.get("edits"))
+        if raw_batch is not None:
+            batch = _decode_batch_edits(raw_batch, from_full=from_full)
+            if batch is not None:
+                return all(
+                    ("" if (it.get("Target") if "Target" in it else it.get("TargetContent")) is None else str(it.get("Target") if "Target" in it else it.get("TargetContent")))
+                    == ("" if (it.get("Replacement") if "Replacement" in it else it.get("ReplacementContent")) is None else str(it.get("Replacement") if "Replacement" in it else it.get("ReplacementContent")))
+                    for it in batch
+                )
+        old_raw = args.get("Target") if "Target" in args else args.get("TargetContent")
+        new_raw = args.get("Replacement") if "Replacement" in args else args.get("ReplacementContent")
+        if old_raw is not None or new_raw is not None:
+            old_dec = _decode_compact_str(old_raw, from_full=from_full) if old_raw is not None else ""
+            new_dec = _decode_compact_str(new_raw, from_full=from_full) if new_raw is not None else ""
+            if old_dec is not None and new_dec is not None:
+                return old_dec == new_dec
+    if tool_name in ("write_file", "write_to_file"):
+        if _decode_bool(args.get("Append"), from_full=from_full):
+            raw_c = args.get("Content") if "Content" in args else (args.get("CodeContent") if "CodeContent" in args else args.get("content"))
+            dec = _decode_compact_str(raw_c, from_full=from_full)
+            if dec == "":
+                return True
+    return False
+
+
+def _estimate_changed_lines(
+    tool_name: str,
+    args: dict[str, Any],
+    result_content: str,
+    *,
+    from_full: bool,
+    deadline: float,
+    early_stop_at: int,
+) -> tuple[int | None, bool]:
+    """Return (estimated_changed_lines_or_None, timed_out)."""
+    reported = _parse_reported_delta(result_content)
+    if reported is not None:
+        return (reported, False)
 
     if tool_name in ("write_file", "write_to_file"):
         raw_content = args.get("Content")
@@ -339,10 +426,15 @@ def _estimate_changed_lines(
             raw_content = args.get("content")
         decoded = _decode_compact_str(raw_content, from_full=from_full)
         if decoded is None:
-            return None
-        if not decoded:
-            return 0
-        return len(decoded.splitlines())
+            return (None, False)
+        is_append = _decode_bool(args.get("Append"), from_full=from_full)
+        is_overwrite = _decode_bool(args.get("Overwrite"), from_full=from_full)
+        if is_append:
+            return (len(decoded.splitlines()) if decoded else 0, False)
+        # If Overwrite=True and result doesn't confirm brand-new creation, old file delta is unknown.
+        if is_overwrite and "created file" not in result_content.lower():
+            return (None, False)
+        return (len(decoded.splitlines()) if decoded else 0, False)
 
     if tool_name in ("edit_file", "replace_file_content", "multi_replace_file_content"):
         raw_batch = args.get("Edits")
@@ -353,9 +445,11 @@ def _estimate_changed_lines(
         if raw_batch is not None:
             batch = _decode_batch_edits(raw_batch, from_full=from_full)
             if batch is None:
-                return None
+                return (None, False)
             total = 0
             for item in batch:
+                if time.monotonic() > deadline:
+                    return (None, True)
                 old_val = item.get("Target")
                 if old_val is None:
                     old_val = item.get("TargetContent")
@@ -365,7 +459,9 @@ def _estimate_changed_lines(
                 old_s = "" if old_val is None else str(old_val)
                 new_s = "" if new_val is None else str(new_val)
                 total += _bounded_diff_lines(old_s, new_s)
-            return total
+                if total >= early_stop_at:
+                    return (total, False)
+            return (total, False)
 
         old_raw = args.get("Target")
         if old_raw is None:
@@ -377,30 +473,75 @@ def _estimate_changed_lines(
             old_dec = _decode_compact_str(old_raw, from_full=from_full) if old_raw is not None else ""
             new_dec = _decode_compact_str(new_raw, from_full=from_full) if new_raw is not None else ""
             if old_dec is None or new_dec is None:
-                return None
-            return _bounded_diff_lines(old_dec, new_dec)
+                return (None, False)
+            if time.monotonic() > deadline:
+                return (None, True)
+            return (_bounded_diff_lines(old_dec, new_dec), False)
 
-    return None
+    return (None, False)
 
 
-def _is_unattended_origin(text: str) -> bool:
-    if not text or not UNATTENDED_ORIGIN_RE.search(text):
+def _is_unattended_envelope(text: str) -> bool:
+    """Parse structured JSON or leading YAML/header envelope only (ignores prose examples)."""
+    if not text:
         return False
-    return not bool(EXPLICIT_ESCALATION_RE.search(text))
+    cleaned = re.sub(r"^\s*<USER_REQUEST>\s*|\s*</USER_REQUEST>\s*$", "", text.strip())
+    if not cleaned:
+        return False
+
+    # Case 1: Top-level JSON envelope at start of message.
+    if cleaned.startswith("{"):
+        try:
+            obj, _ = json.JSONDecoder().raw_decode(cleaned)
+        except Exception:
+            obj = None
+        if isinstance(obj, dict):
+            src = str(obj.get("source") or obj.get("origin") or "").strip().lower()
+            if src in UNATTENDED_ORIGINS:
+                return obj.get("allow_codex_escalation") is not True
+            return False
+
+    # Case 2: Leading YAML frontmatter or leading key: value header block.
+    lines = cleaned.split("\n")
+    idx = 0
+    in_frontmatter = False
+    if lines and lines[0].strip() == "---":
+        in_frontmatter = True
+        idx = 1
+
+    headers: dict[str, str] = {}
+    while idx < len(lines) and idx < 40:
+        line = lines[idx]
+        idx += 1
+        if in_frontmatter and line.strip() == "---":
+            break
+        if not line.strip():
+            if not in_frontmatter:
+                break
+            continue
+        m = HEADER_KV_RE.match(line)
+        if not m:
+            break
+        key = m.group(1).lower()
+        val = m.group(2).strip().strip('"').strip("'").lower()
+        if key not in headers:
+            headers[key] = val
+
+    src = headers.get("source") or headers.get("origin") or ""
+    if src in UNATTENDED_ORIGINS:
+        return headers.get("allow_codex_escalation") != "true"
+    return False
 
 
 def _is_user_opt_out(text: str, *, after_offer: bool = False) -> bool:
     if not text:
         return False
-    cleaned = re.sub(r"</?USER_REQUEST>", "", text).strip()
+    cleaned = _normalize_quotes(re.sub(r"</?USER_REQUEST>", "", text)).strip()
     if not cleaned:
         return False
     if NEGATED_OPT_OUT_RE.search(cleaned):
-        # Strip negated refusal spans before checking affirmative opt-out.
         stripped = NEGATED_OPT_OUT_RE.sub(" ", cleaned)
-        if OPT_OUT_RE.search(stripped):
-            return True
-        return False
+        return bool(OPT_OUT_RE.search(stripped))
     if OPT_OUT_RE.search(cleaned):
         return True
     if after_offer and SHORT_DECLINE_RE.match(cleaned):
@@ -411,13 +552,13 @@ def _is_user_opt_out(text: str, *, after_offer: bool = False) -> bool:
 def _closing_slice(text: str) -> str:
     if not text:
         return ""
-    tail = text[-900:] if len(text) > 900 else text
-    return tail.strip()
+    norm = _normalize_quotes(text)
+    return (norm[-900:] if len(norm) > 900 else norm).strip()
 
 
-def _is_closing_offer(text: str) -> bool:
+def _is_closing_audit_offer(text: str) -> bool:
     tail = _closing_slice(text)
-    return bool(tail and CLOSING_OFFER_RE.search(tail))
+    return bool(tail and AUDIT_OFFER_RE.search(tail))
 
 
 def _is_closing_skip(text: str) -> bool:
@@ -425,12 +566,36 @@ def _is_closing_skip(text: str) -> bool:
     return bool(tail and CLOSING_SKIP_RE.search(tail))
 
 
-def _extract_dispatch_status(result_content: str, transcript_path: Path) -> str:
-    """Return Codex dispatch status ('completed', 'running', 'rejected', ...) or ''."""
+def _parse_header_json(text: str) -> dict[str, Any] | None:
+    """Parse the leading dispatch JSON header (skipping Antigravity timestamp lines only)."""
+    for line in text.split("\n"):
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("Created At:") or s.startswith("Completed At:"):
+            continue
+        if s.startswith("{"):
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict) and isinstance(obj.get("status"), str):
+                    return obj
+            except Exception:
+                return None
+        return None
+    return None
+
+
+def _extract_dispatch_header(result_content: str, transcript_path: Path) -> tuple[str, str]:
+    """Return (status_lower, dispatch_id) from header first, falling back to saved output wrapper."""
     if not result_content:
-        return ""
-    candidate_text = result_content
-    m = SAVED_OUTPUT_RE.search(result_content)
+        return ("", "")
+
+    # Prefer the inline JSON header first so quoted text in a report body can never override it.
+    inline_obj = _parse_header_json(result_content)
+    if inline_obj is not None:
+        return (str(inline_obj.get("status") or "").lower(), str(inline_obj.get("dispatch_id") or ""))
+
+    m = SAVED_OUTPUT_LINE_RE.search(result_content)
     if m:
         parsed_url = urlparse(m.group(1))
         if parsed_url.scheme == "file" and parsed_url.path:
@@ -439,24 +604,18 @@ def _extract_dispatch_status(result_content: str, transcript_path: Path) -> str:
                 allowed_root = (transcript_path.parent.parent / "steps").resolve()
                 if not out_path.is_symlink() and out_path.is_file():
                     resolved = out_path.resolve()
-                    # Ensure saved output lives under the same conversation's .system_generated/steps/.
                     if str(resolved).startswith(str(allowed_root) + os.sep):
                         with open(resolved, "r", encoding="utf-8", errors="ignore") as fh:
-                            candidate_text = fh.read(8192)
+                            head_text = fh.read(8192)
+                        saved_obj = _parse_header_json(head_text)
+                        if saved_obj is not None:
+                            return (
+                                str(saved_obj.get("status") or "").lower(),
+                                str(saved_obj.get("dispatch_id") or ""),
+                            )
             except Exception:
-                return ""
-
-    for line in candidate_text.split("\n"):
-        stripped = line.strip()
-        if not stripped or not stripped.startswith("{"):
-            continue
-        try:
-            obj = json.loads(stripped)
-        except Exception:
-            continue
-        if isinstance(obj, dict) and isinstance(obj.get("status"), str):
-            return str(obj["status"]).lower()
-    return ""
+                return ("", "")
+    return ("", "")
 
 
 def _state_dir() -> Path:
@@ -486,48 +645,47 @@ def _has_tier2_marker(conversation_id: str) -> bool:
         return False
 
 
-def _write_tier2_marker(conversation_id: str) -> None:
+def _claim_tier2_marker(conversation_id: str) -> bool:
+    """Atomically claim the once-per-conversation Tier-2 slot via O_CREAT|O_EXCL."""
     marker = _tier2_marker_path(conversation_id)
     if marker is None:
-        return
+        return False
     try:
         sdir = marker.parent
         sdir.mkdir(parents=True, exist_ok=True)
-        # Best-effort prune oldest markers if directory grows large.
-        existing = list(sdir.glob("t2-*.marker"))
-        if len(existing) >= MAX_STATE_MARKERS:
-            existing.sort(key=lambda p: p.stat().st_mtime)
-            for stale in existing[: max(1, len(existing) - MAX_STATE_MARKERS + 50)]:
-                try:
-                    stale.unlink()
-                except Exception:
-                    pass
-        fd, tmp_name = tempfile.mkstemp(prefix=".t2-", dir=str(sdir))
+        if sdir.is_symlink():
+            return False
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(marker), flags, 0o600)
         try:
             os.write(fd, b"1\n")
         finally:
             os.close(fd)
-        os.replace(tmp_name, marker)
-    except Exception:
-        return
+        return True
+    except FileExistsError:
+        return False
+    except OSError:
+        return False
 
 
 def _load_full_steps(
     transcript_path: Path, needed_indices: set[int], deadline: float
-) -> tuple[dict[int, dict[str, Any]], set[int]]:
+) -> tuple[dict[int, dict[str, Any]], set[int], bool]:
     """Stream transcript_full.jsonl for exact unique step_index matches within deadline."""
     if not needed_indices:
-        return ({}, set())
+        return ({}, set(), False)
     full_path = transcript_path.with_name("transcript_full.jsonl")
     if not full_path.is_file() or full_path.is_symlink():
-        return ({}, set())
+        return ({}, set(), False)
     found: dict[int, dict[str, Any]] = {}
     duplicates: set[int] = set()
     try:
         with open(full_path, "r", encoding="utf-8", errors="ignore") as fh:
             for raw in fh:
                 if time.monotonic() > deadline:
-                    break
+                    return (found, duplicates, True)
                 if not raw.strip() or len(raw.encode("utf-8", errors="ignore")) > MAX_JSONL_LINE_BYTES:
                     continue
                 try:
@@ -543,15 +701,22 @@ def _load_full_steps(
                     else:
                         found[idx] = row
     except Exception:
-        return (found, duplicates)
+        return (found, duplicates, False)
     for dup in duplicates:
         found.pop(dup, None)
-    return (found, duplicates)
+    return (found, duplicates, False)
 
 
 def _sanitize_display_name(path: str) -> str:
     raw = Path(path.replace("\\", "/")).name or path
-    cleaned = re.sub(r"[\x00-\x1f\x7f\u2028\u2029]+", " ", raw).strip()
+    chars: list[str] = []
+    for ch in raw:
+        cat = unicodedata.category(ch)
+        if cat.startswith("C") or cat in ("Zl", "Zp"):
+            chars.append(" ")
+        else:
+            chars.append(ch)
+    cleaned = re.sub(r"\s+", " ", "".join(chars)).strip()
     if len(cleaned) > 48:
         cleaned = cleaned[:45] + "..."
     return cleaned or "file"
@@ -576,7 +741,10 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
     # Require explicit normal, idle, non-continuation Stop event (strict fail-open).
     if payload.get("terminationReason") != "NO_TOOL_CALL":
         return {}
-    if payload.get("continuationActive"):
+    if payload.get("continuationActive") is not False:
+        return {}
+    exec_num = payload.get("executionNum")
+    if isinstance(exec_num, int) and exec_num > 0:
         return {}
     if payload.get("fullyIdle") is not True:
         return {}
@@ -601,12 +769,10 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
 
     deadline = _deadline()
 
-    # Stream compact transcript once, capturing lightweight chronological records.
     user_events: list[dict[str, Any]] = []
+    system_events: list[dict[str, Any]] = []
     planner_events: list[dict[str, Any]] = []
-    # Pending tool calls from the latest PLANNER_RESPONSE awaiting paired GENERIC results:
-    pending_tcs: list[dict[str, Any]] = []
-    pending_tc_cursor = 0
+    current_planner: dict[str, Any] | None = None
     seen_step_indices: set[int] = set()
     dup_compact_indices: set[int] = set()
     malformed_rows: list[int] = []
@@ -642,202 +808,250 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
                 truncated_fields = step.get("truncated_fields")
                 trunc_set = set(truncated_fields) if isinstance(truncated_fields, list) else set()
 
-                if step_type in ("USER_INPUT", "SYSTEM_MESSAGE"):
+                if step_type == "SYSTEM_MESSAGE":
                     content = str(step.get("content") or "")
-                    if _is_unattended_origin(content):
+                    if _is_unattended_envelope(content):
                         return {}
-                    if step_type == "USER_INPUT":
-                        pending_tcs = []
-                        pending_tc_cursor = 0
-                        user_events.append(
-                            {
-                                "row": row_pos,
-                                "step_index": step_idx if valid_idx else None,
-                                "source": str(step.get("source") or ""),
-                                "content": content,
-                                "content_truncated": "content" in trunc_set,
-                            }
-                        )
-                    continue
-
-                if step_type == "PLANNER_RESPONSE":
-                    pending_tcs = []
-                    pending_tc_cursor = 0
-                    has_content = "content" in step and step["content"] is not None
-                    content_str = str(step["content"]) if has_content else ""
-                    raw_tcs = step.get("tool_calls")
-                    tc_entries: list[dict[str, Any]] = []
-                    if isinstance(raw_tcs, list):
-                        for tc_idx, tc in enumerate(raw_tcs):
-                            if not isinstance(tc, dict):
-                                continue
-                            entry = {
-                                "planner_row": row_pos,
-                                "planner_step_index": step_idx if valid_idx else None,
-                                "tc_idx": tc_idx,
-                                "tc": tc,
-                                "tc_truncated": "tool_calls" in trunc_set,
-                                "result_row": None,
-                                "result_step_index": None,
-                                "result_status": None,
-                                "result_error": None,
-                                "result_content": "",
-                                "result_truncated": False,
-                            }
-                            tc_entries.append(entry)
-                    pending_tcs = tc_entries
-                    planner_events.append(
+                    system_events.append(
                         {
                             "row": row_pos,
+                            "type": "SYSTEM_MESSAGE",
                             "step_index": step_idx if valid_idx else None,
-                            "content": content_str,
+                            "content": content,
                             "content_truncated": "content" in trunc_set,
-                            "tool_calls": tc_entries,
-                            "tool_calls_truncated": "tool_calls" in trunc_set,
                         }
                     )
                     continue
 
-                if step_type == "GENERIC" and pending_tc_cursor < len(pending_tcs):
-                    target = pending_tcs[pending_tc_cursor]
-                    pending_tc_cursor += 1
-                    target["result_row"] = row_pos
-                    target["result_step_index"] = step_idx if valid_idx else None
-                    target["result_status"] = str(step.get("status") or "")
-                    target["result_error"] = step.get("error")
-                    target["result_content"] = str(step.get("content") or "")
-                    target["result_truncated"] = "content" in trunc_set
+                if step_type == "USER_INPUT":
+                    current_planner = None
+                    content = str(step.get("content") or "")
+                    if _is_unattended_envelope(content):
+                        return {}
+                    user_events.append(
+                        {
+                            "row": row_pos,
+                            "type": "USER_INPUT",
+                            "step_index": step_idx if valid_idx else None,
+                            "source": str(step.get("source") or ""),
+                            "content": content,
+                            "content_truncated": "content" in trunc_set,
+                        }
+                    )
+                    continue
+
+                if step_type == "PLANNER_RESPONSE":
+                    has_content = "content" in step and step["content"] is not None
+                    content_str = str(step["content"]) if has_content else ""
+                    raw_tcs = step.get("tool_calls")
+                    compact_tcs = [tc for tc in raw_tcs if isinstance(tc, dict)] if isinstance(raw_tcs, list) else []
+                    pe = {
+                        "row": row_pos,
+                        "type": "PLANNER_RESPONSE",
+                        "step_index": step_idx if valid_idx else None,
+                        "content": content_str,
+                        "content_truncated": "content" in trunc_set,
+                        "compact_tcs": compact_tcs,
+                        "tool_calls_truncated": "tool_calls" in trunc_set,
+                        "generic_results": [],
+                    }
+                    planner_events.append(pe)
+                    current_planner = pe
+                    continue
+
+                if step_type == "GENERIC" and current_planner is not None:
+                    current_planner["generic_results"].append(
+                        {
+                            "row": row_pos,
+                            "type": "GENERIC",
+                            "step_index": step_idx if valid_idx else None,
+                            "status": str(step.get("status") or ""),
+                            "error": step.get("error"),
+                            "content": str(step.get("content") or ""),
+                            "content_truncated": "content" in trunc_set,
+                        }
+                    )
     except Exception:
         return {}
 
-    # Require an explicit user turn (never fire on system/injected-only transcripts).
     explicit_users = [u for u in user_events if u["source"] == "USER_EXPLICIT"]
     if not explicit_users:
         return {}
-    last_user = explicit_users[-1]
-    last_user_row = last_user["row"]
+    last_user_row = explicit_users[-1]["row"]
 
-    # Fail open if any malformed JSON row could obscure turn boundaries, offers, or results.
     if any(r >= last_user_row for r in malformed_rows):
         return {}
     has_prior_malformed = bool(malformed_rows)
 
-    # Determine which historical/current steps need full lookup from transcript_full.jsonl.
+    # Identify all steps requiring verified recovery from transcript_full.jsonl.
     needed_full: set[int] = set()
-    for u in explicit_users:
-        if u["content_truncated"] and u["step_index"] is not None and u["step_index"] not in dup_compact_indices:
-            needed_full.add(u["step_index"])
+    for ev in user_events + system_events:
+        if ev["content_truncated"] and ev["step_index"] is not None and ev["step_index"] not in dup_compact_indices:
+            needed_full.add(ev["step_index"])
     for pe in planner_events:
-        if pe["content_truncated"] and pe["step_index"] is not None and pe["step_index"] not in dup_compact_indices:
-            needed_full.add(pe["step_index"])
-        if pe["row"] > last_user_row and pe["tool_calls_truncated"]:
-            if pe["step_index"] is not None and pe["step_index"] not in dup_compact_indices:
-                needed_full.add(pe["step_index"])
-        for tce in pe["tool_calls"]:
-            tname, _ = _normalize_monitor_tool(tce["tc"], from_full=False)
-            if tname == "get_codex_dispatch_result" and tce["result_truncated"]:
-                rsi = tce["result_step_index"]
-                if rsi is not None and rsi not in dup_compact_indices:
-                    needed_full.add(rsi)
+        si = pe["step_index"]
+        if si is not None and si not in dup_compact_indices:
+            if pe["content_truncated"] or pe["tool_calls_truncated"]:
+                needed_full.add(si)
+        for gr in pe["generic_results"]:
+            gsi = gr["step_index"]
+            if gr["content_truncated"] and gsi is not None and gsi not in dup_compact_indices:
+                needed_full.add(gsi)
 
-    full_steps, dup_full_indices = _load_full_steps(transcript_path, needed_full, deadline)
-    if time.monotonic() > deadline:
+    full_steps, dup_full_indices, timed_out = _load_full_steps(transcript_path, needed_full, deadline)
+    if timed_out or time.monotonic() > deadline:
         return {}
+
+    def _valid_full_row(ev: dict[str, Any], field: str) -> dict[str, Any] | None:
+        si = ev.get("step_index")
+        if si is None or si in dup_compact_indices or si in dup_full_indices:
+            return None
+        row = full_steps.get(si)
+        if not isinstance(row, dict):
+            return None
+        if str(row.get("type") or "") != ev.get("type"):
+            return None
+        ft = row.get("truncated_fields")
+        if isinstance(ft, list) and field in ft:
+            return None
+        if field not in row:
+            return None
+        return row
 
     def _resolved_text(ev: dict[str, Any]) -> tuple[str, bool]:
         if not ev["content_truncated"]:
             return (ev["content"], True)
-        si = ev["step_index"]
-        if si is not None and si in full_steps and si not in dup_full_indices:
-            return (str(full_steps[si].get("content") or ""), True)
+        row = _valid_full_row(ev, "content")
+        if row is not None and row.get("content") is not None:
+            return (str(row["content"]), True)
         return (ev["content"], False)
 
-    # Check current-turn closing text FIRST (cheap brake: if already asked/explained skip -> allow stop!).
+    def _resolved_tool_calls(pe: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+        if not pe["tool_calls_truncated"]:
+            return (pe["compact_tcs"], False)
+        row = _valid_full_row(pe, "tool_calls")
+        if row is not None and isinstance(row.get("tool_calls"), list):
+            return ([tc for tc in row["tool_calls"] if isinstance(tc, dict)], True)
+        return (pe["compact_tcs"], False)
+
+    # Check anti-recursion on recovered full user/system envelopes too.
+    for ev in user_events + system_events:
+        if ev["content_truncated"]:
+            full_txt, ok = _resolved_text(ev)
+            if ok and _is_unattended_envelope(full_txt):
+                return {}
+
+    # Verify closing reply of the current turn FIRST (cheap brake; fail open if truncated & unrecoverable).
     current_turn_planners = [pe for pe in planner_events if pe["row"] > last_user_row]
     if not current_turn_planners:
         return {}
-    last_turn_planner = current_turn_planners[-1]
-    closing_text, _ = _resolved_text(last_turn_planner)
-    if _is_closing_offer(closing_text) or _is_closing_skip(closing_text):
+    closing_text, closing_ok = _resolved_text(current_turn_planners[-1])
+    if not closing_ok:
+        return {}
+    if _is_closing_audit_offer(closing_text) or _is_closing_skip(closing_text):
         return {}
 
-    # Scan Codex monitor tool calls with confirmed GENERIC results across the conversation.
+    # Scan Codex monitor tool calls with confirmed GENERIC results (strict server & dispatch_id match).
+    seen_completed_ids: dict[str, int] = {}
     last_codex_completed_row = -1
     last_codex_propose_row = -1
     codex_proposed_or_rejected = False
+    anonymous_completion_seq = 0
 
     for pe in planner_events:
-        for tce in pe["tool_calls"]:
-            tname, _ = _normalize_monitor_tool(tce["tc"], from_full=False)
+        tcs, from_full = _resolved_tool_calls(pe)
+        results = pe["generic_results"]
+        for tc_idx, tc in enumerate(tcs):
+            tname, _ = _normalize_monitor_tool(tc, from_full=from_full)
             if tname not in ("get_codex_dispatch_result", "propose_codex_dispatch"):
                 continue
-            # Require a confirmed DONE result with no error.
-            if tce["result_row"] is None or tce["result_status"] != "DONE" or tce["result_error"]:
+            if tc_idx >= len(results):
+                continue
+            gr = results[tc_idx]
+            if gr["status"] != "DONE" or gr["error"]:
                 continue
             if tname == "propose_codex_dispatch":
-                last_codex_propose_row = max(last_codex_propose_row, tce["result_row"])
+                last_codex_propose_row = max(last_codex_propose_row, gr["row"])
                 codex_proposed_or_rejected = True
             elif tname == "get_codex_dispatch_result":
-                r_content = tce["result_content"]
-                if tce["result_truncated"]:
-                    rsi = tce["result_step_index"]
-                    if rsi is not None and rsi in full_steps and rsi not in dup_full_indices:
-                        r_content = str(full_steps[rsi].get("content") or "")
-                dispatch_status = _extract_dispatch_status(r_content, transcript_path)
-                if dispatch_status == "completed":
-                    last_codex_completed_row = max(last_codex_completed_row, tce["result_row"])
-                elif dispatch_status == "rejected":
+                r_content, _ = _resolved_text(gr)
+                disp_status, resp_id = _extract_dispatch_header(r_content, transcript_path)
+                req_id = _extract_requested_dispatch_id(tc, from_full=from_full)
+                if req_id and resp_id and req_id != resp_id:
+                    continue
+                if disp_status == "completed":
+                    effective_id = resp_id or req_id
+                    if not effective_id:
+                        anonymous_completion_seq += 1
+                        effective_id = f"__anon_{anonymous_completion_seq}"
+                    # Only advance completion boundary on the FIRST time this completed dispatch is read.
+                    if effective_id not in seen_completed_ids:
+                        seen_completed_ids[effective_id] = gr["row"]
+                        last_codex_completed_row = max(last_codex_completed_row, gr["row"])
+                elif disp_status == "rejected":
                     codex_proposed_or_rejected = True
 
-    # Evaluate user opt-outs (including contextual short declines right after an offer) & prior offers.
+    # Single-pass O(N) timeline linking each explicit user turn to the immediately preceding assistant reply.
     prior_first_pass_offered = False
     unverifiable_history_for_tier2 = False
+    unverifiable_opt_out_after_audit = False
     last_opt_out_row = -1
     any_opt_out = False
 
-    # Build chronological timeline of explicit user turns and final planner replies per turn.
+    p_cursor = 0
+    num_planners = len(planner_events)
     for idx, u in enumerate(explicit_users):
         u_row = u["row"]
+        prev_last_planner: dict[str, Any] | None = None
+        while p_cursor < num_planners and planner_events[p_cursor]["row"] < u_row:
+            prev_last_planner = planner_events[p_cursor]
+            p_cursor += 1
+
         prev_offer = False
-        if idx > 0:
-            prev_u_row = explicit_users[idx - 1]["row"]
-            between = [pe for pe in planner_events if prev_u_row < pe["row"] < u_row]
-            if between:
-                prev_text, prev_ok = _resolved_text(between[-1])
-                if not prev_ok:
-                    unverifiable_history_for_tier2 = True
-                if _is_closing_offer(prev_text):
-                    prev_offer = True
-                    prior_first_pass_offered = True
+        if idx > 0 and prev_last_planner is not None and prev_last_planner["row"] > explicit_users[idx - 1]["row"]:
+            prev_text, prev_ok = _resolved_text(prev_last_planner)
+            if not prev_ok:
+                unverifiable_history_for_tier2 = True
+            elif _is_closing_audit_offer(prev_text):
+                prev_offer = True
+                prior_first_pass_offered = True
+
         u_text, u_ok = _resolved_text(u)
         if not u_ok:
             unverifiable_history_for_tier2 = True
-        if _is_user_opt_out(u_text, after_offer=prev_offer):
+            if last_codex_completed_row >= 0 and u_row > last_codex_completed_row:
+                unverifiable_opt_out_after_audit = True
+        elif _is_user_opt_out(u_text, after_offer=prev_offer):
             any_opt_out = True
             last_opt_out_row = u_row
 
-    # Also check lastUserInput with contextual awareness if it matches a short decline right after an offer.
+    # Also evaluate lastUserInput contextually against the immediately preceding turn's closing reply.
     if last_user_input:
         last_prev_offer = False
         if len(explicit_users) >= 2:
             prev_u_row = explicit_users[-2]["row"]
-            between = [pe for pe in planner_events if prev_u_row < pe["row"] < last_user_row]
-            if between:
-                prev_text, _ = _resolved_text(between[-1])
-                last_prev_offer = _is_closing_offer(prev_text)
+            prev_reply = None
+            for pe in planner_events:
+                if prev_u_row < pe["row"] < last_user_row:
+                    prev_reply = pe
+                elif pe["row"] >= last_user_row:
+                    break
+            if prev_reply is not None:
+                pt, pok = _resolved_text(prev_reply)
+                last_prev_offer = pok and _is_closing_audit_offer(pt)
         if _is_user_opt_out(last_user_input, after_offer=last_prev_offer):
             any_opt_out = True
             last_opt_out_row = last_user_row
 
-    # Decide Tier 1 vs Tier 2 BEFORE any diff calculation!
     cutoff = max(last_user_row, last_codex_completed_row, last_codex_propose_row)
 
     # ---- TIER 1: Post-Audit Closure (never runs diff) ----
     if last_codex_completed_row >= 0:
-        if any(r >= last_codex_completed_row for r in malformed_rows):
-            return {}
-        # Retain Tier-1 opt-out for the declined change set (any opt-out after the latest completed audit).
-        if last_opt_out_row > last_codex_completed_row:
+        if (
+            unverifiable_opt_out_after_audit
+            or any(r >= last_codex_completed_row for r in malformed_rows)
+            or last_opt_out_row > last_codex_completed_row
+        ):
             return {}
 
         tier1_files: list[str] = []
@@ -845,27 +1059,22 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
         for pe in current_turn_planners:
             if pe["row"] <= cutoff:
                 continue
-            full_tcs = None
-            if pe["tool_calls_truncated"] and pe["step_index"] in full_steps and pe["step_index"] not in dup_full_indices:
-                raw_full = full_steps[pe["step_index"]].get("tool_calls")
-                if isinstance(raw_full, list):
-                    full_tcs = raw_full
-
-            for tce in pe["tool_calls"]:
-                if tce["result_row"] is None or tce["result_status"] != "DONE" or tce["result_error"]:
+            tcs, from_full = _resolved_tool_calls(pe)
+            results = pe["generic_results"]
+            for tc_idx, tc in enumerate(tcs):
+                if tc_idx >= len(results):
                     continue
-                use_full = full_tcs is not None and tce["tc_idx"] < len(full_tcs) and isinstance(full_tcs[tce["tc_idx"]], dict)
-                tc_obj = full_tcs[tce["tc_idx"]] if use_full else tce["tc"]
-                tname, args = _normalize_monitor_tool(tc_obj, from_full=use_full)
-                raw_path = _extract_edit_path(tname, args, from_full=use_full)
+                gr = results[tc_idx]
+                if gr["status"] != "DONE" or gr["error"]:
+                    continue
+                tname, args = _normalize_monitor_tool(tc, from_full=from_full)
+                raw_path = _extract_edit_path(tname, args, from_full=from_full)
                 if not raw_path:
                     continue
                 norm = _normalize_path(raw_path, workspace_root)
                 if not _is_substantive_code_path(norm, exclude_styles=True):
                     continue
-                # Respect explicit zero-line delta if reported.
-                reported = _parse_reported_delta(tce["result_content"])
-                if reported == 0:
+                if _is_known_zero_edit(tname, args, gr["content"], from_full=from_full):
                     continue
                 if norm not in seen_t1:
                     seen_t1.add(norm)
@@ -886,9 +1095,10 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
             ),
         }
 
-    # ---- TIER 2: First-Pass Audit (at most once per conversation) ----
+    # ---- TIER 2: First-Pass Audit (strictly at most once per conversation) ----
     if (
-        codex_proposed_or_rejected
+        not conversation_id
+        or codex_proposed_or_rejected
         or any_opt_out
         or prior_first_pass_offered
         or unverifiable_history_for_tier2
@@ -907,28 +1117,35 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
             return {}
         if pe["row"] <= cutoff:
             continue
-        full_tcs = None
-        if pe["tool_calls_truncated"] and pe["step_index"] in full_steps and pe["step_index"] not in dup_full_indices:
-            raw_full = full_steps[pe["step_index"]].get("tool_calls")
-            if isinstance(raw_full, list):
-                full_tcs = raw_full
-
-        for tce in pe["tool_calls"]:
+        tcs, from_full = _resolved_tool_calls(pe)
+        results = pe["generic_results"]
+        for tc_idx, tc in enumerate(tcs):
             if time.monotonic() > deadline:
                 return {}
-            if tce["result_row"] is None or tce["result_status"] != "DONE" or tce["result_error"]:
+            if tc_idx >= len(results):
                 continue
-            use_full = full_tcs is not None and tce["tc_idx"] < len(full_tcs) and isinstance(full_tcs[tce["tc_idx"]], dict)
-            tc_obj = full_tcs[tce["tc_idx"]] if use_full else tce["tc"]
-            tname, args = _normalize_monitor_tool(tc_obj, from_full=use_full)
-            raw_path = _extract_edit_path(tname, args, from_full=use_full)
+            gr = results[tc_idx]
+            if gr["status"] != "DONE" or gr["error"]:
+                continue
+            tname, args = _normalize_monitor_tool(tc, from_full=from_full)
+            raw_path = _extract_edit_path(tname, args, from_full=from_full)
             if not raw_path:
                 continue
             norm = _normalize_path(raw_path, workspace_root)
             if not _is_substantive_code_path(norm, exclude_styles=True):
                 continue
 
-            delta = _estimate_changed_lines(tname, args, tce["result_content"], from_full=use_full)
+            remaining_for_single = max(1, TIER2_SINGLE_FILE_LINES - tier2_changed_lines)
+            delta, diff_timed_out = _estimate_changed_lines(
+                tname,
+                args,
+                gr["content"],
+                from_full=from_full,
+                deadline=deadline,
+                early_stop_at=remaining_for_single,
+            )
+            if diff_timed_out:
+                return {}
             if delta is None or delta <= 0:
                 continue
             tier2_changed_lines += delta
@@ -947,7 +1164,10 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
     if not threshold_reached:
         return {}
 
-    _write_tier2_marker(conversation_id)
+    # Atomically claim the conversation's sole Tier-2 slot; fail open if already claimed or unwritable.
+    if not _claim_tier2_marker(conversation_id):
+        return {}
+
     shown = _format_shown_files(tier2_files)
     return {
         "decision": "continue",

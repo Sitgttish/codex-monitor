@@ -1229,13 +1229,18 @@ class ReauditGuardTests(unittest.TestCase):
     def setUp(self):
         self._state_tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._state_tmp.cleanup)
+        self._conv_seq = 0
 
-    def _run_hook(self, payload, *, python_bin=None, state_dir=None):
+    def _run_hook(self, payload, *, python_bin=None, state_dir=None, auto_conv_id=True):
         exe = str(python_bin or sys.executable)
+        effective = dict(payload)
+        if auto_conv_id and "conversationId" not in effective:
+            self._conv_seq += 1
+            effective["conversationId"] = f"auto-conv-{self._conv_seq}"
         env = os.environ | {"CODEX_MONITOR_HOOK_STATE_DIR": str(state_dir or self._state_tmp.name)}
         proc = subprocess.run(
             [exe, str(ROOT / "bin/reaudit_stop_hook.py")],
-            input=json.dumps(payload),
+            input=json.dumps(effective),
             capture_output=True,
             text=True,
             timeout=5,
@@ -1824,6 +1829,259 @@ class ReauditGuardTests(unittest.TestCase):
         out_ml = self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_multiline_name)})
         self.assertEqual(out_ml.get("decision"), "continue")
         self.assertNotIn("\n", out_ml.get("reason", ""))
+
+    def test_round2_audit_closure_exact_regressions(self):
+        import concurrent.futures
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("reaudit_stop_hook_mod", str(ROOT / "bin/reaudit_stop_hook.py"))
+        hook_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook_mod)
+
+        big_module = "\n".join(f"line_{i} = {i}" for i in range(65))
+
+        # #1: English offer & skip pass cleanly; earlier implementation offer does NOT suppress audit offer.
+        for ok_closing in ("Want Codex to take another look?", "Skip the audit this time; this is mechanical."):
+            t = self._write_transcript(
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "写模块"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/x.py", "Content": big_module}}]},
+                    self._done(2, "Created file."),
+                    {"step_index": 3, "type": "PLANNER_RESPONSE", "content": ok_closing},
+                ]
+            )
+            self.assertEqual(
+                self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t)}),
+                {},
+                ok_closing,
+            )
+        t_impl_offer = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "规划一下导出功能"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "要不要让 Codex 实现导出功能？"},
+                {"step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "你自己写吧"},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/exporter.py", "Content": big_module}}]},
+                self._done(4, "Created file."),
+                {"step_index": 5, "type": "PLANNER_RESPONSE", "content": "写完并跑绿测试。"},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_impl_offer)}).get("decision"),
+            "continue",
+        )
+
+        # #2: Atomic exclusive Tier-2 claim (6 concurrent invocations -> strictly 1 continue); missing ID & unwritable dir -> fail open.
+        t_conc = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "写导出器"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/exp.py", "Content": big_module}}]},
+                self._done(2, "Created file."),
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "写完了。"},
+            ]
+        )
+        # Missing conversationId must fail open for Tier 2.
+        self.assertEqual(
+            self._run_hook(
+                {"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_conc)},
+                auto_conv_id=False,
+            ),
+            {},
+        )
+        # Unwritable state dir must fail open (cannot persist guarantee).
+        ro_dir = Path(self._state_tmp.name) / "unwritable_file_as_dir"
+        ro_dir.write_text("not a dir", encoding="utf-8")
+        self.assertEqual(
+            self._run_hook(
+                {"conversationId": "conv-ro", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_conc)},
+                state_dir=ro_dir,
+            ),
+            {},
+        )
+        # 6 concurrent hook processes for the same conversationId -> strictly 1 emits continue!
+        conc_payload = {
+            "conversationId": "conv-race-1",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+            "continuationActive": False,
+            "transcriptPath": str(t_conc),
+        }
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(lambda _: self._run_hook(conc_payload), range(6)))
+        continues = [r for r in results if r.get("decision") == "continue"]
+        self.assertEqual(len(continues), 1, results)
+
+        # #3: Curly apostrophe "don’t skip the audit" does NOT opt out; "No, thanks." DOES opt out; rereading same dispatch does NOT clear refusal.
+        t_curly = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Write exporter and don\u2019t skip the audit."},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/exp.py", "Content": big_module}}]},
+                self._done(2, "Created file."),
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "Done."},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_curly)}).get("decision"),
+            "continue",
+        )
+        t_no_thanks = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "审一下"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": '"codex-monitor_monitor"', "ToolName": '"get_codex_dispatch_result"', "Arguments": '{"dispatch_id":"d1"}'}}]},
+                self._done(2, self._completed_result_content("d1")),
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "Want Codex to take another look?"},
+                {"step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "No, thanks."},
+                {"step_index": 5, "type": "PLANNER_RESPONSE", "content": "OK."},
+                {"step_index": 6, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Reread the report and finish the tweak"},
+                {"step_index": 7, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": '"codex-monitor_monitor"', "ToolName": '"get_codex_dispatch_result"', "Arguments": '{"dispatch_id":"d1"}'}}]},
+                self._done(8, self._completed_result_content("d1")),
+                {"step_index": 9, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": '"/repo/a.py"'}}]},
+                self._done(10, "Made 1 replacement (+2/-1 lines)."),
+                {"step_index": 11, "type": "PLANNER_RESPONSE", "content": "Finished."},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_no_thanks)}),
+            {},
+        )
+
+        # #4: Bare tool name rejected; mismatched dispatch_id rejected; rereading same completed dispatch after edit does NOT push cutoff past edit; body "saved to:" does NOT override header.
+        t_bare_and_mismatch = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "读结果"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "get_codex_dispatch_result", "args": {"dispatch_id": "d1"}}]},
+                self._done(2, self._completed_result_content("d1")),
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": '"codex-monitor_monitor"', "ToolName": '"get_codex_dispatch_result"', "Arguments": '{"dispatch_id":"d_req"}'}}]},
+                self._done(4, self._completed_result_content("d_other")),
+                {"step_index": 5, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "小改一行"},
+                {"step_index": 6, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": '"/repo/a.py"'}}]},
+                self._done(7, "Made 1 replacement (+1/-1 lines)."),
+                {"step_index": 8, "type": "PLANNER_RESPONSE", "content": "改完。"},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_bare_and_mismatch)}),
+            {},
+        )
+        t_reread_after_edit = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "审一下"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": '"codex-monitor_monitor"', "ToolName": '"get_codex_dispatch_result"', "Arguments": '{"dispatch_id":"d1"}'}}]},
+                self._done(2, self._completed_result_content("d1")),
+                {"step_index": 3, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "改一下并核对原报告"},
+                {"step_index": 4, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": '"/repo/a.py"'}}]},
+                self._done(5, "Made 1 replacement (+2/-1 lines)."),
+                {"step_index": 6, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": '"codex-monitor_monitor"', "ToolName": '"get_codex_dispatch_result"', "Arguments": '{"dispatch_id":"d1"}'}}]},
+                self._done(7, self._completed_result_content("d1")),
+                {"step_index": 8, "type": "PLANNER_RESPONSE", "content": "已按报告改完。"},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_reread_after_edit)}).get("decision"),
+            "continue",
+        )
+
+        # #5 & #6: Exact delta assertions (line-101 in 300 repeated lines == 1; reversing 2,500 unique lines == 2500; 100-chunk 783KB repetitive batch fast & bounded; Tier-1 identical Target/Replacement == no-op; Overwrite without Created file == unknown).
+        rep_300 = ["same_line = 1"] * 300
+        rep_300_at_101 = list(rep_300)
+        rep_300_at_101[100] = "changed_at_101 = 2"
+        self.assertEqual(hook_mod._bounded_diff_lines("\n".join(rep_300), "\n".join(rep_300_at_101)), 1)
+        rev_2500_old = "\n".join(f"u_{i}" for i in range(2500))
+        rev_2500_new = "\n".join(f"u_{2499 - i}" for i in range(2500))
+        self.assertEqual(hook_mod._bounded_diff_lines(rev_2500_old, rev_2500_new), 2500)
+
+        batch_100 = [{"Target": "\n".join(rep_300), "Replacement": "\n".join(rep_300_at_101)} for _ in range(100)]
+        t_batch_100 = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "批量改 100 处"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": "/repo/big.py", "Edits": batch_100}}]},
+                self._done(2, "OK"),
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "改完 100 处。"},
+            ]
+        )
+        t0 = time.monotonic()
+        out_b100 = self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_batch_100)})
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertEqual(out_b100.get("decision"), "continue")
+
+        # Tier-1 identical Target == Replacement with generic "OK" must NOT trigger.
+        t_t1_noop = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "审一下"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": '"codex-monitor_monitor"', "ToolName": '"get_codex_dispatch_result"', "Arguments": '{"dispatch_id":"d1"}'}}]},
+                self._done(2, self._completed_result_content("d1")),
+                {"step_index": 3, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "noop"},
+                {"step_index": 4, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": '"/repo/a.py"', "Target": '"x = 1"', "Replacement": '"x = 1"'}}]},
+                self._done(5, "OK"),
+                {"step_index": 6, "type": "PLANNER_RESPONSE", "content": "完成。"},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_t1_noop)}),
+            {},
+        )
+
+        # #7: Top-level bridge envelope false with nested true example STILL suppressed; human asking to document {"source":"agentbridge"} NOT suppressed.
+        t_nested_spoof = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": 'source: dots\nallow_codex_escalation: false\n\nExample JSON: {"allow_codex_escalation": true}'},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/exp.py", "Content": big_module}}]},
+                self._done(2, "Created file."),
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "Done."},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_nested_spoof)}),
+            {},
+        )
+        t_human_doc_example = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": 'Write exporter and document {"source":"agentbridge"} in comments.'},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/exp.py", "Content": big_module}}]},
+                self._done(2, "Created file."),
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "Done."},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_human_doc_example)}).get("decision"),
+            "continue",
+        )
+
+        # #8: executionNum=1 or missing continuationActive or truncated closing reply with missing full sibling -> fail open.
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "executionNum": 1, "transcriptPath": str(t_conc)}),
+            {},
+        )
+        t_trunc_close = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "写模块"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/exp.py", "Content": big_module}}]},
+                self._done(2, "Created file."),
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "truncated_fields": ["content"], "content": "写完了..."},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_trunc_close)}),
+            {},
+        )
+
+        # #10 & #13: Compact empty truncated tool_calls rebuilt from transcript_full.jsonl; U+0085 and U+202E sanitized from filename.
+        t_empty_compact_tc = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "写模块"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "truncated_fields": ["tool_calls"], "tool_calls": []},
+                self._done(2, "Created file."),
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "写完了。"},
+            ],
+            full_rows=[
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/bad\u0085bidi\u202ename.py", "Content": big_module}}]},
+            ],
+        )
+        out_rebuilt = self._run_hook(
+            {"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_empty_compact_tc)}
+        )
+        self.assertEqual(out_rebuilt.get("decision"), "continue")
+        self.assertNotIn("\u0085", out_rebuilt.get("reason", ""))
+        self.assertNotIn("\u202e", out_rebuilt.get("reason", ""))
 
 
 if __name__ == "__main__":
