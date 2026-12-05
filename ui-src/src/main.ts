@@ -1,0 +1,356 @@
+import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
+import { z } from 'zod';
+import { MonitorView } from './render';
+import type { FingerprintState, MonitorListState, Preferences, QuotaSnapshot, SessionDetail } from './types';
+
+const app = new App({ name: 'Codex Monitor', version: '1.0.0' }, {});
+const systemTheme = matchMedia('(prefers-color-scheme: dark)');
+let prefs: Preferences = { auto_follow: true, theme_override: 'system' };
+let list: MonitorListState | undefined;
+let selected: string | null = null;
+let dispatch: string | null = null;
+let inputTarget: { thread: string | null; dispatch: string | null } | null = null;
+let detail: SessionDetail | null = null;
+let quota: QuotaSnapshot | null = null;
+let quotaRevision = 0;
+let quotaLoading = false;
+let listSampleTime = 0;
+let rendered = '';
+let fingerprint = '';
+let ready = false;
+let revision = 0;
+let busy = 0;
+let queue: Promise<void> = Promise.resolve();
+
+// Serialize dispatch updates and polling. Quota calibration runs independently.
+function run(action: () => Promise<void>): Promise<void> {
+  busy++;
+  const job = queue.then(action).catch((e: unknown) => {
+    view.showToast(e instanceof Error ? e.message : String(e));
+    view.setSyncStatus('offline');
+  }).finally(() => { busy--; });
+  queue = job;
+  return job;
+}
+
+async function call<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+  const res = await app.callServerTool({ name, arguments: args });
+  if (res.isError || !res.structuredContent) {
+    const block = res.content.find(b => b.type === 'text');
+    throw new Error(block?.type === 'text' ? block.text : `工具调用失败 ${name}`);
+  }
+  return res.structuredContent as T;
+}
+
+function applyTheme() {
+  const ctx = app.getHostContext();
+  const hostTheme = ctx?.theme ?? (systemTheme.matches ? 'dark' : 'light');
+  const theme = prefs.theme_override === 'system' ? hostTheme : prefs.theme_override;
+  const useHostPalette = prefs.theme_override === 'system' || prefs.theme_override === ctx?.theme;
+
+  document.documentElement.dataset.themeSource = useHostPalette ? 'host' : 'manual';
+  if (useHostPalette && ctx?.styles?.variables) {
+    applyHostStyleVariables(ctx.styles.variables);
+  } else {
+    const style = document.documentElement.style;
+    for (let i = style.length - 1; i >= 0; i--) {
+      const prop = style.item(i);
+      if (prop.startsWith('--color-')) style.removeProperty(prop);
+    }
+    const hostFont = ctx?.styles?.variables?.['--font-sans'];
+    if (hostFont) style.setProperty('--font-sans', hostFont);
+  }
+  applyDocumentTheme(theme);
+  view.setTheme(theme);
+}
+
+function target(key: string | null, id: string | null) {
+  selected = key;
+  dispatch = id;
+  revision++;
+}
+
+function renderList() {
+  if (!list) return;
+  const delta = view.getViewMode() === 'overview' && list.running_count
+    ? (performance.now() - listSampleTime) / 1000 : 0;
+  const projects = delta ? list.projects.map(project => ({
+    ...project,
+    sessions: project.sessions.map(session => session.status === 'running' && session.elapsed_seconds != null
+      ? { ...session, elapsed_seconds: session.elapsed_seconds + delta } : session),
+  })) : list.projects;
+  view.setListState({ ...list, projects, quota }, selected);
+}
+
+async function refresh(initial?: MonitorListState, focus = false) {
+  const version = revision;
+  const quotaVersion = quotaRevision;
+  const state = initial ?? await call<MonitorListState>('app_list_state');
+  const sampleTime = initial && initial === list ? listSampleTime : performance.now();
+  if (version !== revision) return;
+  const sessions = state.projects.flatMap(p => p.sessions);
+  const key = selected ?? state.pending_dispatches[0]?.session_key ?? sessions[0]?.session_key ?? null;
+  const request = dispatch ?? key;
+  let session: SessionDetail | null = null;
+  if (request && view.getViewMode() === 'detail') {
+    try {
+      session = await call<SessionDetail>('app_get_session', { session_key: request });
+    } catch (err) {
+      if (state.projects.some(p => p.sessions.some(s => s.session_key === key))) throw err;
+      // A removed dispatch should not leave the panel permanently offline.
+      if (version !== revision) return;
+      const fallback = sessions[0]?.session_key;
+      if (fallback) session = await call<SessionDetail>('app_get_session', { session_key: fallback });
+    }
+  }
+  if (version !== revision) return;
+  list = state;
+  listSampleTime = sampleTime;
+  const snapshot = state.quota;
+  if (quotaVersion === quotaRevision && snapshot && (!quota?.captured_at
+    || (snapshot.captured_at && Date.parse(snapshot.captured_at) >= Date.parse(quota.captured_at)))) {
+    quota = snapshot;
+  }
+  selected = session?.session_key ?? key;
+  renderList();
+  const serialized = JSON.stringify(session);
+  if (rendered !== serialized || focus) {
+    detail = session;
+    view.setSessionDetail(session, prefs.auto_follow);
+    rendered = serialized;
+  }
+  const focusId = dispatch ?? session?.rounds.at(-1)?.dispatch_id;
+  if (focus && focusId) {
+    const card = document.querySelector<HTMLElement>(`.cm-round[data-dispatch-id="${CSS.escape(focusId)}"], .cm-approval-card[data-dispatch-id="${CSS.escape(focusId)}"]`);
+    if (card) {
+      card.tabIndex = -1;
+      card.focus({ preventScroll: true });
+      card.scrollIntoView({ block: 'start' });
+    }
+  }
+  fingerprint = state.fingerprint;
+  view.setSyncStatus('live');
+}
+
+function setQuota(snapshot: QuotaSnapshot) {
+  quota = snapshot;
+  quotaRevision++;
+  view.setQuota(snapshot);
+}
+
+async function refreshQuota(manual: boolean) {
+  if (!ready || quotaLoading) return;
+  quotaLoading = true;
+  view.setQuotaLoading(true);
+  try {
+    const snapshot = await call<QuotaSnapshot>('app_refresh_quota');
+    if (!ready) return;
+    setQuota(snapshot);
+    if (manual) {
+      const toast = !snapshot.error ? '额度已实时校准'
+        : snapshot.available ? '已显示可用额度，校准或缓存未完成' : '暂时无法获取额度';
+      view.showToast(toast);
+    }
+  } catch {
+    if (ready && manual) view.showToast('暂时无法校准额度');
+  } finally {
+    quotaLoading = false;
+    if (ready) view.setQuotaLoading(false);
+  }
+}
+
+async function refreshAfterAction() {
+  try {
+    await refresh();
+  } catch {
+    fingerprint = '';  // Retry on the next poll, even after a successful mutation.
+    view.setSyncStatus('offline');
+  }
+}
+
+async function message(text: string) {
+  try {
+    const res = await app.sendMessage({ role: 'user', content: [{ type: 'text', text }] });
+    if (res.isError) throw new Error();
+  } catch {
+    view.showToast('操作已保存，未能通知 Gemini，请回到对话查看。');
+  }
+}
+
+async function savePrefs(change: Partial<Preferences>) {
+  try {
+    prefs = await call<Preferences>('app_save_preferences', change);
+  } finally {
+    view.setAutoFollow(prefs.auto_follow);
+    applyTheme();
+  }
+}
+
+const view = new MonitorView(document.querySelector<HTMLElement>('#app')!, {
+  onSelectSession(key, id) {
+    target(key, id ?? null);
+    void run(() => refresh(list, true));
+  },
+  onApprove: payload => run(async () => {
+    await call('app_approve_dispatch', { ...payload });
+    await refreshAfterAction();
+    const { dispatch_id, model, effort, sandbox, fast_mode } = payload;
+    const fastLabel = fast_mode ? ' · Fast Mode' : '';
+    if (app.getHostCapabilities()?.message) {
+      view.showToast('已批准，Codex 正在启动...');
+      await message(`我已在 Codex Monitor 批准派单 ${dispatch_id}（模型 ${model} / ${effort} / ${sandbox}${fastLabel}），Codex 已开始后台执行。请运行 waiter 等待完成并核验后用大白话汇总结果。`);
+    } else {
+      view.showToast('已批准并启动 Codex（当前为全局视图，完成后可回到对话让 Gemini 汇总）');
+    }
+  }),
+  onReject: payload => run(async () => {
+    await call('app_reject_dispatch', { ...payload });
+    await refreshAfterAction();
+    view.showToast('已拒绝派单');
+    if (app.getHostCapabilities()?.message) {
+      await message(`我已在 Codex Monitor 拒绝派单 ${payload.dispatch_id}。${payload.reason ? '原因：' + payload.reason : ''}`);
+    }
+  }),
+  onCancel: id => run(async () => {
+    await call('app_cancel_dispatch', { dispatch_id: id });
+    await refreshAfterAction();
+    view.showToast('已发送停止信号');
+  }),
+  onToggleAutoFollow: enabled => { void run(() => savePrefs({ auto_follow: enabled })); },
+  onToggleTheme: () => { void run(() => savePrefs({
+    theme_override: document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark',
+  })); },
+  onRefresh: () => { void run(() => refresh()); },
+  onRefreshQuota: () => refreshQuota(true),
+  onViewModeChange(mode) {
+    if (mode === 'overview') {
+      renderList();
+    } else {
+      const version = revision;
+      void run(async () => {
+        if (version === revision && view.getViewMode() === 'detail') await refresh(list);
+      });
+    }
+  },
+  onOpenFile: filePath => { void run(async () => {
+    const absolute = filePath.startsWith('/') ? filePath : `${detail?.work_dir ?? ''}/${filePath}`;
+    const request = { method: 'com.google.antigravity/toggle-aux-pane',
+      params: { tabType: 'fileView', uri: 'file://' + encodeURI(absolute).replace(/#/g, '%23').replace(/\?/g, '%3F') } };
+    try {
+      // Antigravity extends the SDK's closed standard request union.
+      const res = await app.request(request as Parameters<App['request']>[0], z.object({ isError: z.boolean().optional() }).passthrough());
+      if (res.isError) throw new Error();
+    } catch {
+      view.showToast('当前视图无法打开此文件');
+    }
+  }); },
+  onOpenExternalLink: url => { void run(async () => {
+    if (!/^https?:\/\//i.test(url) || !app.getHostCapabilities()?.openLinks || (await app.openLink({ url })).isError) {
+      view.showToast('当前视图无法打开链接');
+    }
+  }); },
+  onCopyText: (text, label) => { void run(async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const area = document.createElement('textarea');
+      area.value = text;
+      document.body.append(area);
+      try {
+        area.select();
+        if (!document.execCommand('copy')) throw new Error('当前视图无法复制');
+      } finally { area.remove(); }
+    }
+    view.showToast(`已复制${label}`);
+  }); },
+});
+
+let launchState: MonitorListState | undefined;
+let launchFocus = false;
+app.ontoolinput = ({ arguments: args }) => {
+  const id = typeof args?.dispatch_id === 'string' ? args.dispatch_id : null;
+  const thread = typeof args?.thread_id === 'string' ? args.thread_id : null;
+  inputTarget = { dispatch: id, thread };
+  if (id || thread) {
+    launchFocus = true;
+    target(thread, id);
+    view.setViewMode('detail');
+    const version = revision;
+    if (ready) void run(async () => { if (version === revision) await refresh(undefined, true); });
+  }
+};
+app.ontoolresult = res => {
+  const input = inputTarget;
+  inputTarget = null;
+  if (res.isError) {
+    launchFocus = false;
+    target(null, null);
+    view.showToast('无法打开指定派单');
+    return;
+  }
+  const data = res.structuredContent;
+  if (!data) return;
+  const id = typeof data.selected_dispatch_id === 'string' ? data.selected_dispatch_id : input?.dispatch ?? null;
+  const thread = typeof data.selected_thread_id === 'string' ? data.selected_thread_id : input?.thread ?? null;
+  const focus = !!(id || thread);
+  launchFocus = focus;
+  if (focus) view.setViewMode('detail');
+  target(typeof data.selected_session_key === 'string' ? data.selected_session_key : thread, id);
+  launchState = data.list_state as MonitorListState | undefined;
+  if (ready) {
+    const supplied = launchState;
+    void run(() => refresh(supplied, focus));
+  }
+};
+app.ontoolcancelled = ({ reason }) => {
+  if (inputTarget?.dispatch || inputTarget?.thread) target(null, null);
+  inputTarget = null;
+  launchFocus = false;
+  view.showToast(reason || '打开操作已取消');
+};
+app.onhostcontextchanged = applyTheme;
+systemTheme.addEventListener('change', applyTheme);
+
+let timer: number | undefined;
+let quotaTimer: number | undefined;
+app.onteardown = async () => {
+  window.clearInterval(timer);
+  window.clearInterval(quotaTimer);
+  ready = false;
+  return {};
+};
+await run(async () => {
+  await app.connect();
+  view.setViewMode(launchFocus || app.getHostCapabilities()?.message ? 'detail' : 'overview');
+  applyTheme();
+  try { prefs = await call<Preferences>('app_get_preferences'); }
+  catch { view.showToast('未能读取偏好设置，已使用默认值'); }
+  view.setAutoFollow(prefs.auto_follow);
+  applyTheme();
+  ready = true;
+  timer = window.setInterval(() => {
+    if (busy || !ready) return;
+    void run(async () => {
+      const current = await call<FingerprintState>('app_get_fingerprint');
+      if (current.fingerprint !== fingerprint) await refresh();
+      else {
+        if (list?.running_count && view.getViewMode() === 'overview') renderList();
+        view.setSyncStatus('live');
+      }
+    });
+  }, 800);
+  quotaTimer = window.setInterval(() => {
+    if (ready && !busy) void refreshQuota(false);
+  }, 5 * 60 * 1000);
+  try {
+    await refresh(launchState, launchFocus);
+  } finally {
+    if (!quota && ready) {
+      try {
+        const version = quotaRevision;
+        const snapshot = await call<QuotaSnapshot>('app_get_quota');
+        if (ready && version === quotaRevision) setQuota(snapshot);
+      } catch { /* The standalone quota check does not affect dispatch synchronization. */ }
+    }
+  }
+});

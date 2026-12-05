@@ -1,0 +1,20 @@
+# Python virtual environment & caches
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Frontend build dependencies (compiled ui/app.html is tracked directly)
+ui-src/node_modules/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Local runtime state if run in-place
+.monitor-data/

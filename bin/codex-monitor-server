@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+PYTHON_BIN=""
+for candidate in \
+  "${PLUGIN_ROOT}/.venv/bin/python3" \
+  "${HOME}/miniconda3/bin/python3" \
+  "${HOME}/anaconda3/bin/python3" \
+  "${HOME}/.local/bin/python3" \
+  "/opt/homebrew/bin/python3" \
+  "/usr/local/bin/python3" \
+  "$(command -v python3 2>/dev/null || true)"; do
+  if [[ -n "$candidate" && -x "$candidate" ]]; then
+    if "$candidate" -c "import sys, mcp; assert sys.version_info >= (3, 10)" >/dev/null 2>&1; then
+      PYTHON_BIN="$candidate"
+      break
+    fi
+  fi
+done
+
+if [[ -z "$PYTHON_BIN" ]]; then
+  echo "Error: Python 3.10+ with the 'mcp' package was not found. Please run '${PLUGIN_ROOT}/setup.sh' to initialize .venv." >&2
+  exit 1
+fi
+
+export PYTHONUNBUFFERED=1
+export CODEX_MONITOR_PLUGIN_ROOT="${PLUGIN_ROOT}"
+
+exec "$PYTHON_BIN" "${PLUGIN_ROOT}/server/server.py" "$@"

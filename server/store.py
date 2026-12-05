@@ -1,0 +1,1009 @@
+"""File-backed index of Gemini dispatches. Reading the index never creates files."""
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import stat
+import tempfile
+import threading
+import time
+import uuid
+from collections import defaultdict
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from .events import OUTPUT_LIMIT, REPLY_LIMIT, THREAD, clip, objects, parse_events, read_preview, wire_size
+from .quota import Quota
+
+EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
+SANDBOXES = ("read-only", "workspace-write")
+SLUG = re.compile(r"[A-Za-z0-9._:-]+")
+ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,159}")
+PREFERENCES = {"auto_follow": True, "theme_override": "system"}
+TERMINAL = {"completed", "rejected", "failed", "cancelled"}
+ROUND_FIELDS = """dispatch_id status created_at approved_at started_at finished_at model effort sandbox fast_mode work_dir
+    objective human_summary source_conversation context_summary context_files prompt prompt_line_count
+    thread_id resume_session_id gemini_model steps
+    command_count web_search_count file_change_count usage final_reply output_file events_file exit_code reject_reason
+    error_message pid duration_seconds""".split()
+CARD_FIELDS = """dispatch_id resume_session_id project_name work_dir objective human_summary source_conversation
+    context_summary context_files prompt prompt_line_count model effort sandbox fast_mode gemini_model created_at status""".split()
+DETAIL_FIELDS = """session_key thread_id project_name work_dir title human_summary source_conversation
+    status model effort sandbox fast_mode""".split()
+PAYLOAD_LIMIT = 465_000
+ANNOTATION_LIMIT = 1024 * 1024
+SHELL_WRAPPER = re.compile(r"""^/bin/(?:z|ba)?sh\s+-[a-z]*c\s+(['"])([\s\S]*)\1$""")
+
+
+def iso(timestamp=None):
+    return (
+        datetime.now(timezone.utc) if timestamp is None else datetime.fromtimestamp(timestamp, timezone.utc)
+    ).isoformat(timespec="microseconds")
+
+
+def seconds(stamp):
+    try:
+        return datetime.fromisoformat(stamp).timestamp()
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
+def validate_options(model, effort, sandbox, fast_mode=False):
+    if not isinstance(model, str) or not SLUG.fullmatch(model) or model.startswith("-") or len(model) > 160:
+        raise ValueError("Invalid model slug")
+    if effort not in EFFORTS:
+        raise ValueError(f"Unsupported effort: {effort}")
+    if sandbox not in SANDBOXES:
+        raise ValueError(f"Unsupported sandbox: {sandbox}")
+    if type(fast_mode) is not bool:
+        raise ValueError("Invalid fast_mode flag")
+
+
+def atomic_write(path, data):
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+@contextmanager
+def locked(directory, mutex):
+    with mutex:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if directory.is_symlink():
+            raise ValueError("Refusing symbolic link for state directory")
+        fd = os.open(directory / ".state.lock", os.O_NOFOLLOW | os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+
+def pick(data, fields):
+    return {key: data.get(key) for key in fields}
+
+
+def text_budget(value, limit):
+    """Bound the escaped JSON representation, including control characters."""
+    if len(value) <= limit and wire_size(value) <= limit:
+        return value
+    lo, hi = 0, min(len(value), limit)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if wire_size(value[:mid]) + 6 <= limit:
+            lo = mid
+        else:
+            hi = mid - 1
+    return value[:lo] + "…"
+
+
+def grouped(rows):
+    """Connect dispatch IDs, observed thread IDs and approved resume edges."""
+    parent = {}
+
+    def root(key):
+        while key in parent:
+            key = parent[key]
+        return key
+
+    for r in rows:
+        key = root(r["dispatch_id"])
+        for name in ("resume_session_id", "thread_id"):
+            if r.get(name):
+                other = root(r[name])
+                if key != other:
+                    parent[key] = other
+                    key = other
+    groups = defaultdict(list)
+    for r in rows:
+        groups[root(r["dispatch_id"])].append(r)
+    return groups.values()
+
+
+def cached(cache, path, reader):
+    st = path.stat()
+    stamp = (st.st_mtime_ns, st.st_size)
+    if path not in cache or cache[path][0] != stamp:
+        cache[path] = (stamp, reader(path))
+    return cache[path][1]
+
+
+def read_annotations(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        meta = os.fstat(f.fileno())
+        if not stat.S_ISREG(meta.st_mode) or meta.st_size > ANNOTATION_LIMIT:
+            return {}
+        data = json.loads(f.read(ANNOTATION_LIMIT + 1))
+    return data if isinstance(data, dict) else {}
+
+
+def latest_activity(row):
+    if row["status"] == "pending_approval":
+        return "等待你审批"
+    for step in reversed(row["steps"]):
+        if step["kind"] == "command" and step["command"].strip():
+            command = step["command"].strip()
+            wrapper = SHELL_WRAPPER.fullmatch(command)
+            return clip("$ " + " ".join((wrapper[2] if wrapper else command).split()), 256)
+        if step["kind"] == "commentary" and step["text"].strip():
+            return clip(" ".join(step["text"].split()), 256)
+    return None
+
+
+def normalize_thread_usage(rounds):
+    """Convert cumulative `codex exec resume --json` usage into per-round deltas."""
+    prev_by_thread = {}
+    for r in rounds:
+        u = r.get("usage")
+        if not isinstance(u, dict):
+            continue
+        tid = r.get("thread_id")
+        ri = int(u.get("input_tokens") or 0)
+        rc = max(0, min(int(u.get("cached_input_tokens") or 0), ri))
+        ro = int(u.get("output_tokens") or 0)
+        rr = int(u.get("reasoning_output_tokens") or 0)
+        if ri <= 0 and ro <= 0:
+            continue
+        cur = (ri, rc, ro, rr)
+        prev = prev_by_thread.get(tid) if tid else None
+        if (
+            prev is not None
+            and ri >= prev[0]
+            and rc >= prev[1]
+            and ro >= prev[2]
+            and rr >= prev[3]
+            and (ri > prev[0] or ro > prev[2])
+        ):
+            di = ri - prev[0]
+            dc = max(0, min(rc - prev[1], di))
+            do = ro - prev[2]
+            dr = rr - prev[3]
+            r["usage"] = {
+                "input_tokens": di,
+                "cached_input_tokens": dc,
+                "output_tokens": do,
+                "reasoning_output_tokens": dr,
+                "cache_hit_rate": 100 * dc / max(1, di),
+            }
+        if tid:
+            prev_by_thread[tid] = cur
+
+
+def aggregate_usage(rounds):
+    inp = cached_in = out = reasoning = counted = 0
+    for r in rounds:
+        u = r.get("usage")
+        if not isinstance(u, dict):
+            continue
+        ri = int(u.get("input_tokens") or 0)
+        rc = int(u.get("cached_input_tokens") or 0)
+        ro = int(u.get("output_tokens") or 0)
+        rr = int(u.get("reasoning_output_tokens") or 0)
+        if ri <= 0 and ro <= 0:
+            continue
+        inp += ri
+        cached_in += max(0, min(rc, ri))
+        out += ro
+        reasoning += rr
+        counted += 1
+    if counted == 0:
+        return None
+    return dict(
+        input_tokens=inp,
+        cached_input_tokens=cached_in,
+        uncached_input_tokens=max(0, inp - cached_in),
+        output_tokens=out,
+        reasoning_output_tokens=reasoning,
+        total_tokens=inp + out,
+        cache_hit_rate=round(cached_in / inp * 100, 1) if inp > 0 else 0.0,
+        round_count=counted,
+    )
+
+
+def build_usage_summary(records, quota, now):
+    all_rounds = list(records.values())
+    all_time = aggregate_usage(all_rounds)
+    win = (quota or {}).get("primary") or (quota or {}).get("secondary")
+    window_rounds = all_rounds
+    if isinstance(win, dict) and win.get("resets_at") and win.get("window_minutes"):
+        resets_at = win["resets_at"]
+        start_ts = resets_at - win["window_minutes"] * 60
+        window_rounds = [
+            r for r in all_rounds
+            if start_ts <= (seconds(r.get("finished_at") or r.get("updated_at") or r.get("created_at")) or 0) <= resets_at
+        ]
+    current_window = aggregate_usage(window_rounds)
+    estimate = None
+    if (
+        isinstance(quota, dict)
+        and quota.get("available")
+        and isinstance(win, dict)
+        and not win.get("reset_expired")
+        and current_window
+        and current_window["total_tokens"] > 0
+    ):
+        used_pct = float(win.get("used_percent") or 0.0)
+        rem_pct = float(win.get("remaining_percent") or 0.0)
+        if used_pct >= 0.5:
+            ratio = rem_pct / used_pct
+            estimate = dict(
+                basis_window_label=win.get("label") or "当前周期",
+                basis_used_percent=round(used_pct, 1),
+                basis_remaining_percent=round(rem_pct, 1),
+                estimated_remaining_total_tokens=round(current_window["total_tokens"] * ratio),
+                estimated_remaining_uncached_tokens=round(current_window["uncached_input_tokens"] * ratio),
+                estimated_remaining_output_tokens=round(current_window["output_tokens"] * ratio),
+                estimated_remaining_runs=max(0, round(current_window["round_count"] * ratio)),
+                caveat="按本周期 Gemini 派单均值粗估（实际受模型档位、缓存命中率及个人 Codex 用量影响，仅供参考）",
+            )
+    return dict(all_time=all_time, current_window=current_window, estimate=estimate)
+
+
+def message_key(text):
+    return hashlib.blake2s(clip(text, OUTPUT_LIMIT).encode("utf-8", "replace"), digest_size=16).digest()
+
+
+def rollout_turns(path):
+    """Retain only turn metadata and user text from an already matched rollout."""
+    turns = []
+    base, context = {}, {}
+    for event in objects(path):
+        data = event.get("payload")
+        if not isinstance(data, dict):
+            continue
+        kind = event.get("type")
+        if kind == "session_meta":
+            ident = data.get("id") or data.get("session_id")
+            if ident and not path.name.endswith(f"-{ident}.jsonl"):
+                return []
+            base = {"work_dir": clip(data.get("cwd"), 4096)}
+        elif kind == "turn_context":
+            policy = data.get("sandbox_policy") or data.get("sandbox")
+            context = dict(
+                work_dir=clip(data.get("cwd") or base.get("work_dir"), 4096),
+                model=clip(data.get("model"), 160),
+                effort=clip(data.get("effort"), 32),
+                sandbox=clip(policy.get("type") if isinstance(policy, dict) else policy, 80),
+            )
+        elif kind == "response_item" and data.get("role") == "assistant" and turns:
+            # Compare fingerprints with agent messages already in the bridge.
+            # Never use rollout assistant text as monitor output.
+            for block in data.get("content") or []:
+                if isinstance(block, dict) and isinstance(block.get("text"), str):
+                    turns[-1]["messages"].add(message_key(block["text"]))
+        elif kind == "response_item" and data.get("role") == "user":
+            parts = []
+            for block in data.get("content") or []:
+                if not isinstance(block, dict) or not isinstance(block.get("text"), str):
+                    continue
+                value = block["text"].strip()
+                if value.startswith("<environment_context>"):
+                    value = value.partition("</environment_context>")[2].strip()
+                if value and not value.startswith(("# AGENTS.md instructions", "<image ", "</image>")):
+                    parts.append(value)
+            if parts:
+                prompt = "\n".join(parts)
+                turns.append(
+                    dict(
+                        **(context or base),
+                        prompt=clip(prompt, 64_000),
+                        prompt_line_count=len(prompt.splitlines()),
+                        time=seconds(event.get("timestamp")),
+                        messages=set(),
+                    )
+                )
+    return turns
+
+
+class Store:
+    def __init__(self, log_dir=None, sessions_dir=None, data_dir=None):
+        codex = Path.home() / ".codex"
+        self.log_dir = (
+            Path(log_dir or os.getenv("CODEX_MONITOR_LOG_DIR") or codex / "gemini-bridge-logs")
+            .expanduser()
+            .resolve()
+        )
+        sessions_path = (
+            Path(sessions_dir or os.getenv("CODEX_MONITOR_SESSIONS_DIR") or codex / "sessions")
+            .expanduser()
+            .absolute()
+        )
+        self.sessions_dir = sessions_path.resolve()
+        self.data_dir = Path(data_dir or self.log_dir / ".monitor-data").expanduser().absolute()
+        self.quota = Quota(sessions_path, self.data_dir)
+        self.dispatches = self.log_dir / "dispatches"
+        self.lock = threading.Lock()
+        self.index_lock = threading.RLock()
+        self.event_cache, self.rollout_cache, self.model_cache = {}, {}, {}
+        self.record_cache, self.event_headers, self.annotation_cache = {}, {}, {}
+        self.rollout_paths = {}
+        self._index = None
+        self._fingerprint_cache = None
+
+    def transaction(self):
+        return locked(self.dispatches, self.lock)
+
+    def record_path(self, dispatch_id):
+        if not ID.fullmatch(dispatch_id) or self.dispatches.is_symlink():
+            raise ValueError("Invalid dispatch ID or directory")
+        return self.dispatches / (dispatch_id + ".json")
+
+    def record(self, dispatch_id):
+        path = self.record_path(dispatch_id)
+        if path.is_symlink() or not path.is_file():
+            raise KeyError(f"Dispatch not found: {dispatch_id}")
+        with path.open(encoding="utf-8") as f:
+            record = json.load(f)
+        if not isinstance(record, dict) or record.get("dispatch_id") != dispatch_id:
+            raise ValueError("Invalid dispatch record")
+        return record
+
+    def tracked(self):
+        with self.index_lock:
+            records = []
+            if self.dispatches.is_symlink():
+                return records
+            for p in self.dispatches.glob("*.json"):
+                if p.is_symlink() or not p.is_file():
+                    continue
+                try:
+                    rec = cached(self.record_cache, p, lambda path: self.record(path.stem))
+                    if rec.get("status") in TERMINAL | {"pending_approval", "running"} and rec.get(
+                        "created_at"
+                    ):
+                        records.append(rec)
+                except (KeyError, OSError, ValueError):
+                    continue
+            return records
+
+    def write_record(self, record):
+        record["updated_at"] = iso()
+        atomic_write(self.record_path(record["dispatch_id"]), json.dumps(record, ensure_ascii=False))
+
+    def propose(
+        self,
+        objective,
+        prompt,
+        work_dir,
+        model,
+        effort,
+        sandbox,
+        context_summary,
+        context_files,
+        resume_session_id,
+        gemini_model,
+        human_summary="",
+        source_conversation=None,
+        fast_mode=False,
+    ):
+        validate_options(model, effort, sandbox, fast_mode)
+        if not prompt.strip():
+            raise ValueError("Prompt cannot be empty")
+        if not work_dir.strip() or not Path(work_dir).expanduser().is_dir():
+            raise ValueError("work_dir must be an existing directory")
+        work_dir = str(Path(work_dir).expanduser().resolve())
+        if resume_session_id is not None:
+            if not THREAD.fullmatch(resume_session_id) or resume_session_id not in self.index()["threads"]:
+                raise ValueError("Can only resume a thread observed in Gemini bridge logs")
+        dispatch_id = uuid.uuid4().hex
+        rec = dict(
+            dispatch_id=dispatch_id,
+            prompt=prompt,
+            objective=objective,
+            human_summary=human_summary,
+            source_conversation=source_conversation,
+            work_dir=work_dir,
+            model=model,
+            effort=effort,
+            sandbox=sandbox,
+            fast_mode=fast_mode,
+            context_summary=context_summary,
+            context_files=context_files or [],
+            resume_session_id=resume_session_id,
+            gemini_model=gemini_model,
+            status="pending_approval",
+            created_at=iso(),
+            thread_id=None,
+        )
+        with self.transaction():
+            path = self.dispatches / (dispatch_id + ".prompt.md")
+            atomic_write(path, prompt)
+            try:
+                self.write_record(rec)
+            except BaseException:
+                path.unlink(missing_ok=True)
+                raise
+        return rec
+
+    def preferences(self):
+        path = self.data_dir / "preferences.json"
+        if path.is_symlink():
+            raise ValueError("Invalid preferences path")
+        try:
+            with path.open(encoding="utf-8") as f:
+                raw = json.load(f)
+        except (FileNotFoundError, ValueError):
+            raw = {}
+        prefs = PREFERENCES.copy()
+        if isinstance(raw, dict):
+            if type(raw.get("auto_follow")) is bool:
+                prefs["auto_follow"] = raw["auto_follow"]
+            if raw.get("theme_override") in ("system", "light", "dark"):
+                prefs["theme_override"] = raw["theme_override"]
+        return prefs
+
+    def save_preferences(self, auto_follow, theme_override):
+        if theme_override is not None and theme_override not in ("system", "light", "dark"):
+            raise ValueError("Invalid theme_override")
+        with locked(self.data_dir, self.lock):
+            prefs = self.preferences()
+            if auto_follow is not None:
+                prefs["auto_follow"] = auto_follow
+            if theme_override is not None:
+                prefs["theme_override"] = theme_override
+            atomic_write(self.data_dir / "preferences.json", json.dumps(prefs))
+            return prefs
+
+    def inventory(self):
+        paths = list(self.log_dir.glob("*.events.jsonl")) + list(self.log_dir.glob("*.md"))
+        paths.extend(self.annotation_paths())
+        if not self.dispatches.is_symlink():
+            paths.extend(self.dispatches.glob("*.json"))
+        files = {}
+        for path in sorted(set(paths)):
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                continue
+            files[path] = (stat.st_mtime_ns, stat.st_size)
+        digest = hashlib.blake2b(digest_size=16)
+        for path, stamp in files.items():
+            digest.update(repr((str(path), *stamp)).encode())
+        return digest.hexdigest(), files
+
+    def annotation_paths(self):
+        return tuple(
+            directory / "summaries.json"
+            for directory in dict.fromkeys((self.log_dir, self.data_dir))
+            if not directory.is_symlink()
+        )
+
+    def annotate(self, rows, inventory):
+        maps = []
+        for path in self.annotation_paths():
+            if path in inventory:
+                try:
+                    maps.append(cached(self.annotation_cache, path, read_annotations))
+                    continue
+                except (OSError, ValueError, RecursionError):
+                    pass
+            self.annotation_cache.pop(path, None)
+        for row in rows:
+            if row["human_summary"]:
+                continue
+            name = Path(row["events_file"]).name if row["events_file"] else ""
+            keys = (row["dispatch_id"], name, name.removesuffix(".jsonl"), row["thread_id"])
+            for annotations in maps:
+                for key in keys:
+                    entry = annotations.get(key) if key else None
+                    if isinstance(entry, dict):
+                        for field, limit in (("title", 200), ("human_summary", 2048), ("source_conversation", 256)):
+                            if not row.get(field):
+                                value = clip(entry.get(field), limit).strip()
+                                if value:
+                                    row[field] = value
+
+    def artifact(self, rec, field, suffix):
+        value = rec.get(field)
+        if not isinstance(value, str):
+            return None
+        p = Path(value)
+        if not p.is_absolute():
+            p = self.log_dir / p
+        if (
+            p.parent != self.log_dir
+            or not p.name.startswith("codex-reply-")
+            or not p.name.endswith(suffix)
+            or p.is_symlink()
+        ):
+            return None
+        return p
+
+    def events(self, path):
+        if path and path.is_file() and not path.is_symlink():
+            return cached(self.event_cache, path, parse_events)
+        return parse_events(None)
+
+    def matched_turns(self, thread):
+        if not thread or not THREAD.fullmatch(thread):
+            return []
+
+        def candidates():
+            if thread in self.rollout_paths:
+                yield self.rollout_paths[thread]
+            # Local UUIDv7 threads encode their start time. Check exact paths
+            # first, then handle migrated layouts with a literal ID suffix.
+            if thread[14] == "7":
+                try:
+                    started = datetime.fromtimestamp(int(thread[:8] + thread[9:13], 16) / 1000)
+                    for delta in (0, 1, -1):
+                        stamp = started + timedelta(seconds=delta)
+                        yield (
+                            self.sessions_dir
+                            / stamp.strftime("%Y/%m/%d")
+                            / f"rollout-{stamp:%Y-%m-%dT%H-%M-%S}-{thread}.jsonl"
+                        )
+                except (OSError, ValueError, OverflowError):
+                    pass
+            yield from self.sessions_dir.rglob(f"rollout-*-{thread}.jsonl")
+
+        for p in candidates():
+            if p.resolve() == p and p.is_file():
+                self.rollout_paths[thread] = p
+                return cached(self.rollout_cache, p, rollout_turns)
+        return []
+
+    def models(self):
+        path = Path.home() / ".codex/models_cache.json"
+
+        def read(p):
+            with p.open(encoding="utf-8") as f:
+                raw = json.load(f)
+            result = []
+            for m in sorted(raw.get("models", []), key=lambda m: m.get("priority", 999)):
+                if (
+                    m.get("visibility", "list") != "list"
+                    or not SLUG.fullmatch(m.get("slug", ""))
+                    or len(m["slug"]) > 160
+                ):
+                    continue
+                efforts = [
+                    e["effort"]
+                    for e in m.get("supported_reasoning_levels", [])
+                    if isinstance(e, dict) and e.get("effort") in EFFORTS
+                ]
+                result.append(
+                    dict(
+                        slug=m["slug"],
+                        display_name=clip(m.get("display_name") or m["slug"], 160),
+                        description=clip(m.get("description"), 512),
+                        efforts=efforts or list(EFFORTS),
+                        default_effort=m.get("default_reasoning_level"),
+                    )
+                )
+            return result[:50]
+
+        try:
+            return cached(self.model_cache, path, read)
+        except (OSError, ValueError, TypeError, AttributeError):
+            return []
+
+    def _round(self, rec, event_path, out, parsed, updated):
+        row = dict(rec)
+        prompt = rec.get("prompt", "")
+        preview = text_budget(prompt, 100_000)
+        files, file_budget = [], 16_000
+        paths = rec.get("context_files") or []
+        for path in paths:
+            if not isinstance(path, str):
+                continue
+            cost = wire_size(path) + 2
+            if cost > file_budget:
+                break
+            files.append(path)
+            file_budget -= cost
+        context = clip(rec.get("context_summary"), 2048)
+        if len(files) < len(paths):
+            context += f"（另有 {len(paths) - len(files)} 个上下文文件）"
+        row.update(
+            prompt=preview,
+            objective=clip(rec.get("objective"), 2048),
+            human_summary=clip(rec.get("human_summary"), 2048).strip(),
+            source_conversation=clip(rec.get("source_conversation"), 256).strip() or None,
+            context_summary=context,
+            context_files=files,
+            gemini_model=clip(rec.get("gemini_model"), 160),
+            fast_mode=bool(rec.get("fast_mode", False)),
+        )
+        if preview != prompt and rec["source"] == "bridge_interactive":
+            row["prompt_file"] = str(self.dispatches / (rec["dispatch_id"] + ".prompt.md"))
+        row.update(
+            {
+                k: parsed[k]
+                for k in ("steps", "usage", "command_count", "web_search_count", "file_change_count")
+            }
+        )
+        row.update(
+            thread_id=parsed["thread_id"] or rec.get("thread_id"),
+            project_name=Path(rec.get("work_dir") or "").name or rec.get("work_dir") or "Gemini",
+            error_message=rec.get("error_message") or parsed["error_message"],
+            events_file=str(event_path) if event_path else None,
+            output_file=str(out) if out else None,
+            final_reply=read_preview(out, REPLY_LIMIT) or parsed["last_message"] or "",
+            prompt_line_count=rec.get("prompt_line_count", len(prompt.splitlines())),
+            updated_at=max(rec.get("updated_at") or rec["created_at"], updated),
+        )
+        if row.get("started_at") and row.get("finished_at"):
+            row["duration_seconds"] = max(0, seconds(row["finished_at"]) - seconds(row["started_at"]))
+        return row
+
+    def _rows(self, files):
+        rows, claimed = [], set()
+        for record in self.tracked():
+            p = self.record_path(record["dispatch_id"])
+            if p not in files:
+                continue
+            rec = dict(record, source="bridge_interactive")
+            ep = self.artifact(rec, "events_file", ".events.jsonl")
+            out = self.artifact(rec, "output_file", ".md")
+            claimed.add(ep)
+            newest = max(files.get(ep, (0, 0))[0], files.get(out, (0, 0))[0], files[p][0])
+            rows.append(self._round(rec, ep, out, self.events(ep), iso(newest / 1e9)))
+
+        history = defaultdict(list)
+        for ep, (mtime, size) in files.items():
+            if (
+                ep in claimed
+                or ep.parent != self.log_dir
+                or not size
+                or not ep.match("codex-reply-*.events.jsonl")
+            ):
+                continue
+            parsed = self.events(ep)
+            stem = ep.name.removesuffix(".events.jsonl")
+            updated = iso(mtime / 1e9)
+            try:
+                started = iso(datetime.strptime(stem[12:27], "%Y%m%d-%H%M%S").timestamp())
+            except ValueError:
+                started = updated
+            out = self.artifact({"output_file": stem + ".md"}, "output_file", ".md")
+            out = out if out in files else None
+            state = parsed["outcome"] or ("completed" if out and files[out][1] else "running")
+            rec = dict(
+                dispatch_id=stem,
+                created_at=started,
+                approved_at=started,
+                started_at=started,
+                finished_at=updated if state in TERMINAL else None,
+                status=state,
+                objective=stem,
+                work_dir="",
+                model="",
+                effort="",
+                sandbox="",
+                prompt="",
+                gemini_model="Gemini",
+                context_files=[],
+                context_summary="",
+                source="bridge_script",
+            )
+            history[parsed["thread_id"]].append((rec, ep, out, parsed, updated))
+        for thread, entries in history.items():
+            turns = self.matched_turns(thread)
+            remaining = dict(enumerate(turns))
+            for n, (rec, ep, out, parsed, updated) in enumerate(
+                sorted(entries, key=lambda e: e[0]["created_at"])
+            ):
+                stamp = seconds(rec["started_at"])
+                notes = {
+                    message_key(s["text"]) for s in parsed["steps"] if s["kind"] == "commentary" and s["text"]
+                }
+                if parsed["last_message"]:
+                    notes.add(message_key(parsed["last_message"]))
+                matches = [i for i, t in remaining.items() if t["messages"] & notes]
+                nearby = [i for i, t in remaining.items() if t["time"] and abs(t["time"] - stamp) <= 120]
+                candidates = matches or nearby
+                match = (
+                    min(
+                        candidates,
+                        key=lambda i: (
+                            -len(remaining[i]["messages"] & notes),
+                            abs(remaining[i]["time"] - stamp),
+                        ),
+                    )
+                    if candidates
+                    else None
+                )
+                if (
+                    match is None
+                    and len(turns) == len(entries)
+                    and n in remaining
+                    and not remaining[n]["time"]
+                ):
+                    match = n
+                if match is not None:
+                    turn = remaining.pop(match)
+                    rec.update({k: v for k, v in turn.items() if k not in ("messages", "time")})
+                    rec.update(objective=clip(rec["prompt"].splitlines()[0], 240), source="bridge_historical")
+                rows.append(self._round(rec, ep, out, parsed, updated))
+        return sorted(rows, key=lambda r: (r["created_at"], r["dispatch_id"]))
+
+    def index(self):
+        with self.index_lock:
+            fingerprint, inventory = self.inventory()
+            if self._index and self._index["fingerprint"] == fingerprint:
+                return self._index
+            rows = self._rows(inventory)
+            self.annotate(rows, inventory)
+            sessions, aliases, threads, records = {}, {}, set(), {}
+            for rounds in grouped(rows):
+                normalize_thread_usage(rounds)
+                first, last = rounds[0], rounds[-1]
+                key = "session/" + first["dispatch_id"]  # Stable when the first thread.started arrives.
+                aliases[key] = key
+                thread = next((r["thread_id"] for r in reversed(rounds) if r["thread_id"]), None)
+                pending = [r for r in rounds if r["status"] == "pending_approval"]
+                activity = pending[-1] if pending else next(
+                    (r for r in reversed(rounds) if r["status"] == "running"), last
+                )
+                annotated_title = next((r["title"] for r in reversed(rounds) if r.get("title")), "")
+                described = next(
+                    (r for r in reversed(rounds) if r["human_summary"] or r["source_conversation"]), last
+                )
+                for i, r in enumerate(rounds, 1):
+                    r.update(round_number=i, session_key=key)
+                    records[r["dispatch_id"]] = r
+                    aliases[r["dispatch_id"]] = key
+                    if r["thread_id"]:
+                        aliases[r["thread_id"]] = key
+                        threads.add(r["thread_id"])
+                summary = dict(
+                    pick(last, ("work_dir", "project_name", "model", "effort", "sandbox", "fast_mode", "source")),
+                    session_key=key,
+                    thread_id=thread,
+                    title=annotated_title or clip(first["objective"], 200),
+                    human_summary=described["human_summary"],
+                    source_conversation=described["source_conversation"],
+                    latest_activity=latest_activity(activity),
+                    elapsed_seconds=activity.get("duration_seconds"),
+                    command_count=activity["command_count"],
+                    web_search_count=activity["web_search_count"],
+                    file_change_count=activity["file_change_count"],
+                    latest_dispatch_id=activity["dispatch_id"],
+                    latest_pid=activity.get("pid"),
+                    usage=aggregate_usage(rounds),
+                    round_count=len(rounds),
+                    has_pending_approval=bool(pending),
+                    pending_dispatch_id=pending[-1]["dispatch_id"] if pending else None,
+                    status=activity["status"],
+                    created_at=first["created_at"],
+                    updated_at=max(r["updated_at"] for r in rounds),
+                )
+                sessions[key] = (summary, rounds)
+            latest = max((stat[0] for stat in inventory.values()), default=0)
+            self._index = dict(
+                fingerprint=fingerprint,
+                updated_at=iso(latest / 1e9),
+                sessions=sessions,
+                aliases=aliases,
+                threads=threads,
+                records=records,
+                total_sessions=len(sessions),
+                pending_count=sum(r["status"] == "pending_approval" for r in rows),
+                running_count=sum(r["status"] == "running" for r in rows),
+            )
+            for p in self.event_cache.keys() - inventory.keys():
+                del self.event_cache[p]
+            return self._index
+
+    def _event_header(self, path):
+        # exec --json emits thread.started first and its terminal event last.
+        # An active command's final line can span megabytes. Bound both reads.
+        with path.open("rb") as f:
+            first = f.readline(4096)
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - 8192))
+            tail = f.read()
+        try:
+            row = json.loads(first)
+            thread = (
+                row.get("thread_id")
+                if isinstance(row, dict) and row.get("type") == "thread.started"
+                else None
+            )
+            if thread and not THREAD.fullmatch(thread):
+                thread = None
+        except (ValueError, TypeError):
+            thread = None
+        outcome = None
+        lines = tail.splitlines()
+        if size > 8192:  # First fragment might start in the middle of a UTF-8 string.
+            lines = lines[1:]
+        for line in reversed(lines):
+            try:
+                end = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(end, dict):
+                outcome = {"turn.completed": "completed", "turn.failed": "failed", "error": "failed"}.get(
+                    end.get("type")
+                )
+                break
+        return thread, outcome
+
+    def fingerprint(self):
+        with self.index_lock:
+            stamp, files = self.inventory()
+            fields = ("fingerprint", "updated_at", "total_sessions", "pending_count", "running_count")
+            if self._index and self._index["fingerprint"] == stamp:
+                return pick(self._index, fields)
+            if self._fingerprint_cache and self._fingerprint_cache["fingerprint"] == stamp:
+                return self._fingerprint_cache.copy()
+            rows, claimed = [], set()
+            for rec in self.tracked():
+                path = self.artifact(rec, "events_file", ".events.jsonl")
+                claimed.add(path)
+                thread = rec.get("thread_id")
+                if path in files and not thread:
+                    thread, _ = cached(self.event_headers, path, self._event_header)
+                rows.append(dict(rec, thread_id=thread))
+            for path, (_, size) in files.items():
+                if (
+                    path in claimed
+                    or not size
+                    or path.parent != self.log_dir
+                    or not path.match("codex-reply-*.events.jsonl")
+                ):
+                    continue
+                thread, outcome = cached(self.event_headers, path, self._event_header)
+                ident = path.name.removesuffix(".events.jsonl")
+                finished = files.get(path.with_name(ident + ".md"), (0, 0))[1] > 0
+                rows.append(
+                    dict(
+                        dispatch_id=ident,
+                        thread_id=thread,
+                        status=outcome or ("completed" if finished else "running"),
+                    )
+                )
+            self._fingerprint_cache = dict(
+                fingerprint=stamp,
+                updated_at=iso(max((v[0] for v in files.values()), default=0) / 1e9),
+                total_sessions=len(grouped(rows)),
+                pending_count=sum(r["status"] == "pending_approval" for r in rows),
+                running_count=sum(r["status"] == "running" for r in rows),
+            )
+            return self._fingerprint_cache.copy()
+
+    def list_state(self, selected=None):
+        idx = self.index()
+        state = pick(idx, ("fingerprint", "updated_at", "total_sessions", "pending_count", "running_count"))
+        pending, groups = [], {}
+        budget = PAYLOAD_LIMIT - 40_000
+        now = time.time()
+        ordered = sorted(
+            idx["sessions"].values(),
+            key=lambda s: (s[0]["session_key"] == selected, s[0]["has_pending_approval"], s[0]["updated_at"]),
+            reverse=True,
+        )
+        for summary, rounds in ordered:
+            if summary["status"] == "running":
+                started = seconds(idx["records"][summary["latest_dispatch_id"]].get("started_at"))
+                if started:
+                    summary = dict(summary, elapsed_seconds=max(0, now - started))
+            size = wire_size(summary) + wire_size([summary["work_dir"], summary["project_name"]]) + 240
+            if size > budget:
+                continue
+            budget -= size
+            group = groups.setdefault(
+                summary["work_dir"],
+                dict(
+                    pick(summary, ("work_dir", "project_name")),
+                    session_count=0,
+                    pending_count=0,
+                    running_count=0,
+                    sessions=[],
+                    _rounds=[],
+                ),
+            )
+            group["sessions"].append(summary)
+            group["_rounds"].extend(rounds)
+            group["session_count"] += 1
+            group["running_count"] += sum(r["status"] == "running" for r in rounds)
+            for r in reversed(rounds):
+                if r["status"] == "pending_approval":
+                    group["pending_count"] += 1
+                    card = pick(r, CARD_FIELDS)
+                    card.update(
+                        session_key=summary["session_key"],
+                        prompt=clip(r["prompt"], 320),
+                        objective=clip(r["objective"], 320),
+                        context_summary=clip(r["context_summary"], 256),
+                        context_files=[clip(f, 256) for f in r["context_files"][:4]],
+                    )
+                    size = wire_size(card) + 4
+                    if size <= budget:
+                        pending.append(card)
+                        budget -= size
+        project_list = []
+        for g in groups.values():
+            g_rounds = g.pop("_rounds")
+            g["usage"] = aggregate_usage(g_rounds)
+            project_list.append(g)
+        quota_snapshot = self.quota.read_cached_or_rollout()
+        return dict(
+            state,
+            projects=project_list,
+            pending_dispatches=pending,
+            available_models=self.models(),
+            quota=quota_snapshot,
+            usage_summary=build_usage_summary(idx["records"], quota_snapshot, now),
+        )
+
+    def detail(self, key):
+        idx = self.index()
+        if key not in idx["aliases"]:
+            raise KeyError("Session not found")
+        summary, rounds = idx["sessions"][idx["aliases"][key]]
+        focus = next((r for r in rounds if r["dispatch_id"] == key), None)
+        focus = focus or next((r for r in reversed(rounds) if r["status"] == "pending_approval"), rounds[-1])
+        budget = PAYLOAD_LIMIT - wire_size(summary) - 512
+        included = []
+        for r in [focus, *(v for v in reversed(rounds) if v is not focus)]:
+            view = pick(r, ROUND_FIELDS)
+            view.update(round_number=r["round_number"], steps=[])
+            if r.get("prompt_file"):
+                view["prompt_file"] = r["prompt_file"]
+            base = wire_size(view) + 160
+            if base > budget:
+                view["final_reply"] = clip(view["final_reply"], 512)
+                if r["status"] != "pending_approval":
+                    view["prompt"] = clip(view["prompt"], 512)
+                    if r["source"] == "bridge_interactive" and r["prompt"] != view["prompt"]:
+                        view["prompt_file"] = str(self.dispatches / (r["dispatch_id"] + ".prompt.md"))
+                base = wire_size(view) + 160
+                if base > budget:
+                    continue
+            budget -= base
+            included.append((view, r))
+        # Reserve round metadata before allocating any command output.
+        for n, (view, r) in enumerate(included):
+            step_budget = budget // (len(included) - n)
+            steps = []
+            for step in reversed(r["steps"]):
+                size = wire_size(step) + 4
+                if size > step_budget:
+                    break
+                steps.append(step)
+                step_budget -= size
+                budget -= size
+            if len(steps) < len(r["steps"]):
+                steps.append(
+                    dict(id="excerpt", kind="commentary", text="较早的步骤已省略，完整记录见 events.jsonl。")
+                )
+            view["steps"] = steps[::-1]
+        return dict(
+            pick(summary, DETAIL_FIELDS),
+            rounds=sorted((v for v, _ in included), key=lambda v: v["round_number"]),
+        )

@@ -1,0 +1,1015 @@
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from collections import defaultdict
+from contextlib import asynccontextmanager
+from pathlib import Path
+from unittest.mock import patch
+
+from mcp import ClientSession, StdioServerParameters, stdio_client
+
+from server import quota as quota_module, store as store_module
+from server.events import OUTPUT_LIMIT, REPLY_LIMIT, parse_events, wire_size
+from server.runner import alive
+from server.quota import Quota
+from server.store import Store, iso, validate_options
+
+ROOT = Path(__file__).resolve().parents[1]
+URI = "ui://codex-monitor/app.html"
+THREAD = "01234567-1234-7123-8123-0123456789ab"
+FOREIGN = "01234567-1234-7123-8123-0123456789ac"
+WAITER = ROOT / "bin/wait_dispatch.py"
+
+MOCK_RPC = r"""
+import json, os, signal, sys, time
+from pathlib import Path
+if sys.argv[1:] == ["app-server"]:
+    def receive(message):
+        assert json.loads(sys.stdin.readline()) == message
+    def response(**message):
+        print(json.dumps(message), flush=True)
+    receive(dict(jsonrpc="2.0", id=1, method="initialize", params={
+        "clientInfo": {"name": "codex-monitor", "version": "1.0.0"},
+        "capabilities": {"experimentalApi": True},
+    }))
+    response(method="remoteControl/status/changed", params={"status": "connected"})
+    response(id=1, result={"userAgent": "mock"})
+    receive(dict(jsonrpc="2.0", method="initialized"))
+    receive(dict(jsonrpc="2.0", id=2, method="account/rateLimits/read", params={}))
+    if os.getenv("QUOTA_MOCK_PID"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        Path(os.environ["QUOTA_MOCK_PID"]).write_text(str(os.getpid()))
+        time.sleep(60)
+    if os.getenv("QUOTA_MOCK_OFFLINE"):
+        response(id=2, error={"code": -32000, "message": "sensitive diagnostics"})
+    else:
+        response(method="remoteControl/status/changed", params={"status": "listening"})
+        response(id=2, result={"ordinaryUsageAllowed": True, "rateLimits": {
+            "limitId": "codex", "planType": "prolite",
+            "primary": {"usedPercent": 13.2, "windowDurationMins": 10080, "resetsAt": 4000000000},
+            "secondary": {"usedPercent": 40, "windowDurationMins": 300, "resetsAt": 1},
+            "credits": {"hasCredits": True, "unlimited": False, "balance": "1.25"},
+        }})
+    sys.stdin.read()  # Keep the server alive until the client closes its pipes.
+    sys.exit(0)
+"""
+
+MOCK = MOCK_RPC + r"""
+import json, os, signal, subprocess, sys, time
+from pathlib import Path
+def emit(kind, **kw):
+    print(json.dumps(dict(type=kind, **kw)), flush=True)
+def item(kind, ident, typ, **kw):
+    emit("item." + kind, item=dict(id=ident, type=typ, **kw))
+args = sys.argv[1:]
+prompt = sys.stdin.read()
+with open("invocations", "a") as log:
+    print(json.dumps(dict(args=args, cwd=os.getcwd(), prompt=prompt, pid=os.getpid())), file=log)
+emit("thread.started", thread_id="01234567-1234-7123-8123-0123456789ab")
+emit("turn.started")
+item("completed", "note", "agent_message", text="Inspecting changes")
+item("completed", "thought", "reasoning", text="Comparing results")
+item("started", "command", "command_execution", command="echo fixture", aggregated_output="", exit_code=None)
+if prompt == "resist termination":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(90)"])
+    Path("child-pid").write_text(str(child.pid))
+if prompt == "fail":
+    emit("turn.failed", error={"message": "mock failure"})
+    print("stderr failure detail", file=sys.stderr)
+    sys.exit(7)
+until = time.monotonic() + 12
+while not Path("release").is_file() and time.monotonic() < until:
+    time.sleep(.015)
+item("completed", "command", "command_execution", command="echo fixture", aggregated_output="界"*6000, exit_code=0)
+item("completed", "web", "web_search", query="test", action={"type":"search"},results=[{"domain":"example.org","snippet":"answer"}])
+item("completed", "files", "file_change", changes=[{"path":"report.txt","kind":"add"}])
+reply = "verified mock reply"
+Path(args[args.index("-o")+1]).write_text(reply)
+item("completed", "reply", "agent_message", text=reply)
+emit("turn.completed", usage={"input_tokens":100,"cached_input_tokens":20,"output_tokens":6,"reasoning_output_tokens":2})
+"""
+
+
+def write_lines(path, rows):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+def quota_event(stamp, *, used=3, minutes=10080, reset=4_000_000_000):
+    return dict(
+        timestamp=iso(stamp), ordinal=1, type="event_msg",
+        payload=dict(type="token_count", rate_limits=dict(
+            limit_id="codex", plan_type="prolite",
+            primary=dict(used_percent=used, window_minutes=minutes, resets_at=reset),
+            secondary=None, credits=dict(has_credits=False, unlimited=False, balance="0"),
+        )),
+    )
+
+
+class QuotaTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.store = Store(self.base / "logs", self.base / "sessions", self.base / "data")
+        self.folder = self.store.sessions_dir / "2026/12/03"
+        self.path = self.folder / f"rollout-fixture-{FOREIGN}.jsonl"
+        self.now = time.time()
+        self.bin = self.base / "mock codex"
+        self.bin.write_text("#!" + sys.executable + "\n" + MOCK_RPC)
+        self.bin.chmod(0o700)
+
+    def test_rollout_tail_cache_and_privacy(self):
+        secret = "unique personal message and title"
+        unknown = "unexpected string on a quota event"
+        personal = dict(type="event_msg", payload={
+            "type": "user_message", "message": secret, "unrelated_data": quota_event(self.now),
+        })
+        event = quota_event(self.now - 5, used=3.25)
+        event["payload"]["rate_limits"]["private_title"] = unknown
+        write_lines(self.path, [quota_event(self.now + 90, used=99), {"message": "x" * quota_module.TAIL_BYTES},
+                                personal, event, dict(type="session_meta", payload={"title": secret})])
+        with self.path.open("ab") as stream:
+            stream.write(b'{"type":"event_msg","payload":{"type":"token_count","rate_limits":')
+        external = self.base / "outside.jsonl"
+        write_lines(external, [quota_event(self.now + 120, used=99)])
+        (self.folder / "rollout-symlink.jsonl").symlink_to(external)
+        other_day = self.base / "unrelated-day"
+        write_lines(other_day / "rollout-unrelated.jsonl", [quota_event(self.now + 100, used=99)])
+        (self.folder.parent / "04").symlink_to(other_day, target_is_directory=True)
+        too_old = self.folder / "rollout-too-old.jsonl"
+        write_lines(too_old, [quota_event(self.now + 100, used=99)])
+        os.utime(too_old, (self.now - 120, self.now - 120))
+        for index in range(4):
+            write_lines(self.folder / f"rollout-unrelated-{index}.jsonl", [personal])
+        with (
+            patch.object(quota_module, "_read_rollout", wraps=quota_module._read_rollout) as read,
+            patch.object(quota_module, "_rate_limits", side_effect=AssertionError("Network used by a fast read")),
+            patch.object(store_module, "rollout_turns", side_effect=AssertionError("Personal rollout indexed")),
+            patch.object(quota_module.json, "loads", wraps=json.loads) as decode,
+        ):
+            quota = self.store.quota.read_cached_or_rollout()
+            self.assertTrue(decode.call_args_list)
+            self.assertTrue(all(secret.encode() not in call.args[0] for call in decode.call_args_list))
+            state = self.store.list_state()
+            self.store.fingerprint()
+        self.assertEqual(read.call_count, 5)
+        self.assertEqual(quota, state["quota"])
+        self.assertEqual(quota["source"], "rollout_snapshot")
+        self.assertEqual(quota["captured_at"], event["timestamp"])
+        self.assertEqual(quota["primary"]["label"], "周限额（7天）")
+        self.assertEqual(quota["primary"]["remaining_percent"], 96.8)
+        self.assertEqual(state["projects"], [])
+        self.assertNotIn(secret, json.dumps(state))
+        self.assertNotIn(unknown, json.dumps(state))
+        self.assertFalse(self.store.data_dir.exists())
+
+    def test_invalid_or_symlinked_cache_is_ignored(self):
+        self.store.data_dir.mkdir()
+        path = self.store.data_dir / "quota_cache.json"
+        path.write_text('{"available": true, "captured_at": "invalid"}')
+        self.assertEqual(self.store.quota.read_cached_or_rollout()["source"], "unavailable")
+        write_lines(self.path, [quota_event(self.now - 5, minutes=120)])
+        quota = Quota(self.store.sessions_dir, self.store.data_dir)
+        outside = self.base / "outside-cache.json"
+        outside.write_text(json.dumps(dict(
+            available=True, captured_at=iso(self.now + 10),
+            primary=dict(window_minutes=300, used_percent=99),
+        )))
+        path.unlink()
+        path.symlink_to(outside)
+        result = quota.read_cached_or_rollout()
+        self.assertEqual(result["source"], "rollout_snapshot")
+        self.assertEqual(result["primary"]["label"], "2小时限额")
+
+    def test_live_normalization_cache_freshness_and_expired_windows(self):
+        write_lines(self.path, [quota_event(self.now - 10, used=20, minutes=1440)])
+        with patch.dict(os.environ, CODEX_MONITOR_CODEX_BIN=str(self.bin)):
+            live = self.store.quota.refresh_live()
+        self.assertEqual(live["source"], "live_rpc")
+        self.assertTrue(live["ordinary_usage_allowed"])
+        self.assertEqual(live["credits"], dict(has_credits=True, unlimited=False, balance="1.25"))
+        self.assertEqual(live["primary"]["remaining_percent"], 86.8)
+        self.assertEqual(live["secondary"], dict(
+            label="5小时限额", window_minutes=300, used_percent=0.0, remaining_percent=100.0,
+            resets_at=1, reset_expired=True,
+        ))
+        path = self.store.data_dir / "quota_cache.json"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        fresh = Quota(self.store.sessions_dir, self.store.data_dir)
+        self.assertEqual(fresh.read_cached_or_rollout(), live)
+        capture = store_module.seconds(live["captured_at"])
+        with patch.object(quota_module.time, "time", return_value=capture + 61):
+            self.assertEqual(fresh.read_cached_or_rollout()["source"], "cached_rpc")
+        write_lines(self.path, [quota_event(capture + 1, used=25, minutes=2880, reset=int(capture) + 2)])
+        with patch.object(quota_module.time, "time", return_value=capture + 3):
+            newer = fresh.read_cached_or_rollout()
+        self.assertEqual(newer["source"], "rollout_snapshot")
+        self.assertEqual(newer["primary"]["label"], "2天限额")
+        self.assertEqual(newer["primary"]["used_percent"], 0.0)
+        self.assertEqual(newer["primary"]["remaining_percent"], 100.0)
+        self.assertTrue(newer["primary"]["reset_expired"])
+
+    def test_offline_and_timeout_fallback_without_diagnostics_or_child_leaks(self):
+        write_lines(self.path, [quota_event(self.now - 5, minutes=45)])
+        quota = Quota(self.store.sessions_dir, self.store.data_dir, timeout=0.75)
+        with patch.dict(os.environ, CODEX_MONITOR_CODEX_BIN=str(self.bin), QUOTA_MOCK_OFFLINE="1"):
+            fallback = quota.refresh_live()
+        self.assertEqual(fallback["source"], "rollout_snapshot")
+        self.assertEqual(fallback["primary"]["label"], "45分钟限额")
+        self.assertTrue(fallback["error"])
+        self.assertNotIn("sensitive diagnostics", json.dumps(fallback))
+        pid_file = self.base / "mock-pid"
+        started = time.monotonic()
+        with patch.dict(os.environ, CODEX_MONITOR_CODEX_BIN=str(self.bin), QUOTA_MOCK_PID=str(pid_file)):
+            result = quota.refresh_live()
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertIn("timed out", result["error"])
+        self.assertEqual(result["captured_at"], fallback["captured_at"])
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(pid_file.read_text()), 0)
+        self.assertFalse(self.store.data_dir.exists())
+
+
+class HistoricalTests(unittest.TestCase):
+    def test_annotations_and_overview_metrics_follow_bridge_rounds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            store = Store(base / "logs", base / "sessions", base / "data")
+            history = store.log_dir / "codex-reply-script.events.jsonl"
+            write_lines(history, [
+                dict(type="thread.started", thread_id=THREAD),
+                dict(type="item.completed", item=dict(id="cmd", type="command_execution", command="/bin/zsh -lc 'rg -n fixture'")),
+                dict(type="item.completed", item=dict(id="web", type="web_search", query="fixture")),
+                dict(type="item.completed", item=dict(id="files", type="file_change", changes=[dict(path="a.txt", kind="add")])),
+                dict(type="turn.completed"),
+            ])
+            original = history.read_bytes()
+            annotations = store.log_dir / "summaries.json"
+            fallback = store.data_dir / "summaries.json"
+            fallback.parent.mkdir()
+            fallback.write_text(json.dumps({THREAD: {"human_summary": "Fallback", "source_conversation": "Gemini chat"}}))
+            annotations.write_text("{ malformed")
+            self.assertEqual(store.detail(THREAD)["human_summary"], "Fallback")
+            fingerprint = store.fingerprint()["fingerprint"]
+            annotations.write_text(json.dumps({
+                history.name: {"title": "已检查的项目", "human_summary": "找出哪些文件需要更新"},
+            }))
+            self.assertNotEqual(store.fingerprint()["fingerprint"], fingerprint)
+            detail = store.detail(THREAD)
+            session = store.list_state()["projects"][0]["sessions"][0]
+            for response in (detail, session):
+                self.assertEqual(response["title"], "已检查的项目")
+                self.assertEqual(response["human_summary"], "找出哪些文件需要更新")
+                self.assertEqual(response["source_conversation"], "Gemini chat")
+            old_round, = detail["rounds"]
+            self.assertEqual(old_round["human_summary"], session["human_summary"])
+            self.assertEqual(old_round["source_conversation"], session["source_conversation"])
+            self.assertEqual(session["latest_activity"], "$ rg -n fixture")
+            self.assertEqual(session["elapsed_seconds"], old_round["duration_seconds"])
+            self.assertEqual([session[k] for k in ("command_count", "web_search_count", "file_change_count")], [1, 1, 1])
+            self.assertEqual(history.read_bytes(), original)
+            annotations.unlink()
+            annotations.symlink_to(fallback)
+            self.assertEqual(store.detail(THREAD)["human_summary"], "Fallback")
+            rec = store.propose(
+                "Review", "Technical prompt", str(base), "gpt-test", "high", "read-only",
+                "", [], None, "Gemini", "Review the report", "Original conversation",
+            )
+            fallback.write_text(json.dumps({rec["dispatch_id"]: {"human_summary": "Do not override"}}))
+            card, = store.list_state()["pending_dispatches"]
+            self.assertEqual(card["human_summary"], "Review the report")
+            self.assertEqual(card["source_conversation"], "Original conversation")
+            key = card["session_key"]
+            proposal = store.detail(key)
+            self.assertEqual(proposal["rounds"][0]["prompt"], "Technical prompt")
+            self.assertEqual(proposal["rounds"][0]["human_summary"], card["human_summary"])
+            self.assertEqual(proposal["source_conversation"], card["source_conversation"])
+            summary = next(s for p in store.list_state()["projects"] for s in p["sessions"] if s["session_key"] == key)
+            self.assertEqual(summary["latest_activity"], "等待你审批")
+            self.assertEqual(store.record(rec["dispatch_id"])["human_summary"], card["human_summary"])
+            updated = time.time()
+            events = store.log_dir / "codex-reply-running.events.jsonl"
+            write_lines(events, [
+                dict(type="item.completed", item=dict(id="note", type="agent_message", text="Checking\ninput files")),
+            ])
+            store.write_record(dict(rec, status="running", pid=123, started_at=iso(updated - 5), events_file=str(events)))
+            with patch.object(store_module.time, "time", return_value=updated):
+                running = next(s for p in store.list_state()["projects"] for s in p["sessions"] if s["session_key"] == key)
+            self.assertEqual(running["latest_activity"], "Checking input files")
+            self.assertAlmostEqual(running["elapsed_seconds"], 5, places=5)
+            self.assertEqual(running["latest_dispatch_id"], rec["dispatch_id"])
+            self.assertEqual(running["latest_pid"], 123)
+            with patch.object(store_module.time, "time", return_value=updated + 2):
+                running = next(s for p in store.list_state()["projects"] for s in p["sessions"] if s["session_key"] == key)
+            self.assertAlmostEqual(running["elapsed_seconds"], 7, places=5)
+
+    def test_real_bridge_history_and_session_allowlist(self):
+        root = Path.home() / ".codex"
+        logs = root / "gemini-bridge-logs"
+        if not logs.is_dir():
+            self.skipTest("Local Gemini bridge history is unavailable")
+        store = Store(log_dir=logs, sessions_dir=root / "sessions")
+        allowed, expected = set(), {}
+        for path in logs.glob("codex-reply-*.events.jsonl"):
+            if not path.stat().st_size or path.is_symlink():
+                continue
+            counts = defaultdict(set)
+            usage = None
+            with path.open("rb") as f:
+                for line in f:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if row.get("type") == "thread.started":
+                        allowed.add(row["thread_id"])
+                    if row.get("type") == "item.completed":
+                        item = row["item"]
+                        counts[item["type"]].add(item["id"])
+                    if row.get("type") == "turn.completed":
+                        usage = row.get("usage")
+            if usage:
+                expected[path.name] = counts, usage
+        if not expected:
+            self.skipTest("No completed Gemini bridge history found")
+        opened = set()
+
+        def audit(path):
+            self.assertIn(path.name[-42:-6], allowed)
+            opened.add(path)
+            return original(path)
+
+        original = store_module.objects
+        with patch.object(store_module, "objects", side_effect=audit):
+            idx = store.index()
+        self.assertGreater(len(opened), 0)
+        self.assertGreater(len(expected), 0)
+        actual = {Path(r["events_file"]).name: r for r in idx["records"].values() if r.get("events_file")}
+        self.assertTrue(idx["threads"] <= allowed)
+        for name, (counts, usage) in expected.items():
+            row = actual[name]
+            self.assertEqual(row["command_count"], len(counts["command_execution"]))
+            self.assertEqual(row["web_search_count"], len(counts["web_search"]))
+            self.assertEqual(row["project_name"], Path(row["work_dir"]).name)
+            self.assertTrue(row["model"] and row["prompt"] and row["effort"] and row["sandbox"])
+            self.assertTrue(row["final_reply"] and row["output_file"])
+            self.assertGreater(len(Path(row["output_file"]).read_bytes()), 0)
+        for summary, rounds in idx["sessions"].values():
+            raw_by_round = [
+                expected[Path(r["events_file"]).name][1]
+                for r in rounds
+                if r.get("events_file") and Path(r["events_file"]).name in expected
+            ]
+            if not raw_by_round:
+                continue
+            prev_in = 0
+            for r in rounds:
+                if not r.get("events_file") or Path(r["events_file"]).name not in expected:
+                    continue
+                raw_in = expected[Path(r["events_file"]).name][1]["input_tokens"]
+                expected_delta = raw_in - prev_in if prev_in and raw_in > prev_in else raw_in
+                self.assertEqual(r["usage"]["input_tokens"], expected_delta)
+                prev_in = raw_in
+            self.assertEqual(summary["usage"]["input_tokens"], raw_by_round[-1]["input_tokens"])
+        self.assertTrue(any(r["web_search_count"] for r in actual.values()))
+
+    def test_isolated_rollout_partial_events_and_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = Store(base / "logs", base / "sessions")
+            folder = store.sessions_dir / "2026/12/03"
+            meta = dict(
+                type="turn_context",
+                payload=dict(
+                    cwd="/project/demo", effort="high", model="fixture", sandbox_policy={"type": "read-only"}
+                ),
+            )
+
+            def user(text):
+                return dict(
+                    type="response_item",
+                    payload=dict(role="user", content=[dict(type="input_text", text=text)]),
+                )
+
+            write_lines(
+                folder / f"rollout-first-{THREAD}.jsonl",
+                [
+                    meta,
+                    user("<environment_context>secret setup</environment_context>"),
+                    user("round one"),
+                    user("round two"),
+                ],
+            )
+            foreign = folder / f"rollout-other-{FOREIGN}.jsonl"
+            write_lines(foreign, [user("private other conversation")])
+            history = store.log_dir / "codex-reply-20261203-010001.events.jsonl"
+            write_lines(history, [dict(type="thread.started", thread_id=THREAD), {"type": "turn.completed"}])
+            second = store.log_dir / "codex-reply-20261203-020001.events.jsonl"
+            write_lines(second, [dict(type="thread.started", thread_id=THREAD)])
+            with second.open("ab") as f:
+                f.write(b'{"type":"turn.fa')
+            (store.log_dir / "codex-reply-empty.events.jsonl").touch()
+            (store.log_dir / "codex-reply-link.events.jsonl").symlink_to(foreign)
+            write_lines(
+                store.log_dir / "other.events.jsonl", [dict(type="thread.started", thread_id=FOREIGN)]
+            )
+            with patch.object(store_module, "parse_events", wraps=parse_events) as parse:
+                idx = store.index()
+                self.assertEqual(idx["threads"], {THREAD})
+                self.assertEqual(len(idx["records"]), 2)
+                detail = store.detail(THREAD)
+                self.assertEqual(
+                    [(r["round_number"], r["prompt"]) for r in detail["rounds"]],
+                    [(1, "round one"), (2, "round two")],
+                )
+                fingerprint = store.fingerprint()
+                self.assertEqual(parse.call_count, 2)
+                with second.open("ab") as f:
+                    f.write(b'iled","error":{"message":"failed turn"}}\n')
+                self.assertNotEqual(fingerprint["fingerprint"], store.fingerprint()["fingerprint"])
+                self.assertEqual(parse.call_count, 2)  # Polling never replays JSONL.
+                self.assertEqual(store.detail(THREAD)["rounds"][1]["status"], "failed")
+                self.assertEqual(parse.call_count, 3)
+            self.assertNotIn("private other conversation", json.dumps(detail))
+            self.assertFalse(store.dispatches.exists())
+            self.assertFalse(store.data_dir.exists())
+
+    def test_personal_turn_in_a_resumed_bridge_thread(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "logs", Path(tmp) / "sessions")
+            transcript = []
+            for prompt, reply in [
+                ("private personal turn", "personal answer"),
+                ("actual bridge prompt", "bridge answer"),
+            ]:
+                for role, text in (("user", prompt), ("assistant", reply)):
+                    transcript.append(
+                        dict(type="response_item", payload=dict(role=role, content=[dict(text=text)]))
+                    )
+            write_lines(store.sessions_dir / f"rollout-imported-{THREAD}.jsonl", transcript)
+            write_lines(
+                store.log_dir / "codex-reply-imported.events.jsonl",
+                [
+                    dict(type="thread.started", thread_id=THREAD),
+                    dict(
+                        type="item.completed",
+                        item=dict(type="agent_message", id="message", text="bridge answer"),
+                    ),
+                    dict(type="turn.completed"),
+                ],
+            )
+            detail = store.detail(THREAD)
+            self.assertEqual(detail["rounds"][0]["prompt"], "actual bridge prompt")
+            self.assertNotIn("personal", json.dumps(detail))
+
+    def test_input_validation_and_bounded_detail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = Store(base / "logs", base / "sessions")
+            for options in [
+                ("bad model", "low", "read-only"),
+                ("", "low", "read-only"),
+                ("--help", "low", "read-only"),
+                ("m", "bogus", "read-only"),
+                ("m", "high", "danger-full-access"),
+                ("m", "high", "read-only", "yes"),
+            ]:
+                with self.assertRaises(ValueError):
+                    validate_options(*options)
+            props = dict(
+                objective="task",
+                prompt="work",
+                work_dir=tmp,
+                model="m",
+                effort="high",
+                sandbox="read-only",
+                context_summary="",
+                context_files=[],
+                resume_session_id=None,
+                gemini_model="G",
+            )
+            for bad in [
+                dict(prompt="  "),
+                dict(work_dir=str(base / "missing")),
+                dict(resume_session_id=FOREIGN),
+            ]:
+                with self.assertRaises(ValueError):
+                    store.propose(**(props | bad))
+            with self.assertRaises(ValueError):
+                store.record("../escape")
+            rows = [dict(type="thread.started", thread_id=THREAD)]
+            for i in range(140):
+                rows.append(
+                    dict(
+                        type="item.completed",
+                        item=dict(
+                            id=str(i),
+                            type="command_execution",
+                            command="m",
+                            aggregated_output="界" * 9000,
+                            exit_code=0,
+                        ),
+                    )
+                )
+            rows.append(dict(type="turn.completed", usage={}))
+            ep = store.log_dir / "codex-reply-big.events.jsonl"
+            write_lines(ep, rows)
+            ep.with_name("codex-reply-big.md").write_text("界" * 90000)
+            d = store.detail(THREAD)
+            self.assertLess(wire_size(d), 500_000)
+            r = d["rounds"][0]
+            self.assertEqual(r["command_count"], 140)
+            self.assertLess(len(r["steps"]), 140)
+            self.assertLessEqual(len(r["final_reply"].encode()), REPLY_LIMIT)
+            for step in r["steps"]:
+                if step["kind"] == "command":
+                    self.assertTrue(step["output_truncated"])
+                    self.assertLessEqual(len(step["output"].encode()), OUTPUT_LIMIT)
+            prompt = "多行\n" * 50000
+            rec = store.propose(**(props | dict(prompt=prompt, resume_session_id=THREAD)))
+            detail = store.detail(rec["dispatch_id"])
+            self.assertLess(wire_size(detail), 500_000)
+            pending = next(r for r in detail["rounds"] if r["dispatch_id"] == rec["dispatch_id"])
+            self.assertLess(len(pending["prompt"]), len(prompt))
+            self.assertEqual(Path(pending["prompt_file"]).read_text(), prompt)
+            self.assertEqual(store.record(rec["dispatch_id"])["prompt"], prompt)
+
+    def test_resumed_thread_cumulative_usage_is_deduplicated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = Store(base / "logs", base / "sessions", base / "data")
+            props = dict(
+                objective="Resume usage test",
+                work_dir=str(base),
+                model="gpt-6.2-sol",
+                effort="high",
+                sandbox="read-only",
+                context_summary="",
+                context_files=[],
+                gemini_model="Gemini",
+            )
+
+            def add_round(prompt, created_at, finished_at, usage=None, status="completed", resume=None):
+                rec = store.propose(**(props | dict(prompt=prompt, resume_session_id=resume)))
+                ep = store.log_dir / f"codex-reply-{rec['dispatch_id']}.events.jsonl"
+                out = store.log_dir / f"codex-reply-{rec['dispatch_id']}.md"
+                out.write_text("ok")
+                ev = [dict(type="thread.started", thread_id=THREAD)]
+                if usage is not None:
+                    ev.append(dict(type="turn.completed", usage=usage))
+                elif status == "failed":
+                    ev.append(dict(type="turn.failed", error="boom"))
+                write_lines(ep, ev)
+                saved = store.record(rec["dispatch_id"])
+                saved.update(
+                    created_at=created_at,
+                    updated_at=finished_at,
+                    finished_at=finished_at,
+                    status=status,
+                    thread_id=THREAD,
+                    events_file=str(ep),
+                    output_file=str(out),
+                )
+                store.write_record(saved)
+                return rec["dispatch_id"]
+
+            r1 = add_round(
+                "round 1",
+                "2026-12-03T10:00:00Z",
+                "2026-12-03T10:05:00Z",
+                usage=dict(input_tokens=1000, cached_input_tokens=800, output_tokens=50, reasoning_output_tokens=10),
+            )
+            r2_fail = add_round(
+                "round 2 failed",
+                "2026-12-03T11:00:00Z",
+                "2026-12-03T11:01:00Z",
+                usage=None,
+                status="failed",
+                resume=THREAD,
+            )
+            r3 = add_round(
+                "round 3 resumed",
+                "2026-12-04T15:00:00Z",
+                "2026-12-04T15:05:00Z",
+                usage=dict(input_tokens=2500, cached_input_tokens=2000, output_tokens=130, reasoning_output_tokens=30),
+                resume=THREAD,
+            )
+            r4_reset = add_round(
+                "round 4 non-monotonic",
+                "2026-12-04T16:00:00Z",
+                "2026-12-04T16:05:00Z",
+                usage=dict(input_tokens=400, cached_input_tokens=300, output_tokens=20, reasoning_output_tokens=5),
+                resume=THREAD,
+            )
+
+            idx = store.index()
+            recs = idx["records"]
+            self.assertEqual(recs[r1]["usage"]["input_tokens"], 1000)
+            self.assertIsNone(recs[r2_fail]["usage"])
+            self.assertEqual(recs[r3]["usage"]["input_tokens"], 1500)
+            self.assertEqual(recs[r3]["usage"]["cached_input_tokens"], 1200)
+            self.assertEqual(recs[r3]["usage"]["output_tokens"], 80)
+            self.assertEqual(recs[r3]["usage"]["reasoning_output_tokens"], 20)
+            self.assertAlmostEqual(recs[r3]["usage"]["cache_hit_rate"], 80.0)
+            # Non-monotonic counter falls back to raw values without going negative.
+            self.assertEqual(recs[r4_reset]["usage"]["input_tokens"], 400)
+            self.assertEqual(recs[r4_reset]["usage"]["cached_input_tokens"], 300)
+
+            (summary, _) = next(iter(idx["sessions"].values()))
+            self.assertEqual(summary["usage"]["input_tokens"], 2900)
+            self.assertEqual(summary["usage"]["cached_input_tokens"], 2300)
+            self.assertEqual(summary["usage"]["output_tokens"], 150)
+            self.assertEqual(summary["usage"]["reasoning_output_tokens"], 35)
+
+            # Time-window summary only counts rounds inside the active window using deltas.
+            window_end = store_module.seconds("2026-12-04T18:00:00Z")
+            quota = dict(
+                available=True,
+                primary=dict(
+                    label="5小时窗口",
+                    window_minutes=300,
+                    resets_at=window_end,
+                    used_percent=10.0,
+                    remaining_percent=90.0,
+                    reset_expired=False,
+                ),
+            )
+            usage_summary = store_module.build_usage_summary(recs, quota, window_end - 60)
+            self.assertEqual(usage_summary["all_time"]["input_tokens"], 2900)
+            self.assertEqual(usage_summary["current_window"]["input_tokens"], 1900)
+            self.assertEqual(usage_summary["current_window"]["cached_input_tokens"], 1500)
+            self.assertEqual(usage_summary["current_window"]["output_tokens"], 100)
+
+            # Rebuilding index must not mutate cached events in place.
+            store._index = None
+            idx_again = store.index()
+            self.assertEqual(idx_again["records"][r3]["usage"]["input_tokens"], 1500)
+
+
+class WireTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name).resolve()
+        codex = self.base / "mock codex"
+        codex.write_text("#!" + sys.executable + "\n" + MOCK)
+        codex.chmod(0o700)
+        self.store = Store(self.base / "logs", self.base / "sessions", self.base / "plugin data")
+        self.env = dict(
+            CODEX_MONITOR_LOG_DIR=str(self.store.log_dir),
+            CODEX_MONITOR_SESSIONS_DIR=str(self.store.sessions_dir),
+            CODEX_MONITOR_CODEX_BIN=str(codex),
+            PYTHONDONTWRITEBYTECODE="1",
+            TMPDIR=str(self.base),
+        )
+        self.prompt = dict(
+            objective="Verify the fixture", prompt="literal $HOME\n多行 ' \" text", work_dir=str(self.base)
+        )
+
+    @asynccontextmanager
+    async def connect(self, equals=False, extra=None):
+        data = str(self.store.data_dir)
+        args = ["--data-dir=" + data] if equals else ["--data-dir", data]
+        params = StdioServerParameters(
+            command="bash", args=[str(ROOT / "bin/codex-monitor-server"), *args], env=self.env | (extra or {})
+        )
+        with (self.base / "mcp.stderr").open("a") as log:
+            async with stdio_client(params, errlog=log) as (reader, writer):
+                async with ClientSession(reader, writer) as client:
+                    await client.initialize()
+                    yield client
+
+    async def call(self, client, name, args=None):
+        res = await client.call_tool(name, args or {})
+        self.assertFalse(res.isError, res.content)
+        self.assertTrue(res.content[0].text)
+        self.assertIsInstance(res.structuredContent, dict)
+        return res.structuredContent
+
+    async def waiter(self, ident, timeout="6"):
+        child = await asyncio.create_subprocess_exec(
+            sys.executable,
+            str(WAITER),
+            ident,
+            "--timeout",
+            timeout,
+            "--poll",
+            ".02",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=os.environ | self.env,
+        )
+        out, err = await asyncio.wait_for(child.communicate(), float(timeout) + 3)
+        self.assertEqual(err, b"")
+        return child.returncode, json.loads(out)
+
+    async def wait_file(self, name):
+        for _ in range(300):
+            path = self.base / name
+            if path.is_file() and path.stat().st_size:
+                return path
+            await asyncio.sleep(0.02)
+        self.fail("Mock did not create " + name)
+
+    async def test_resource_tools_and_persistence(self):
+        html = self.base / "custom.html"
+        html.write_bytes((ROOT / "ui/app.html").read_bytes())
+        async with self.connect(equals=True, extra=dict(CODEX_MONITOR_HTML=str(html))) as client:
+            tools = {t.name: t for t in (await client.list_tools()).tools}
+            visible = {
+                "open_codex_monitor",
+                "propose_codex_dispatch",
+                "get_codex_dispatch_result",
+                "list_codex_dispatches",
+            }
+            hidden = {
+                "app_" + k
+                for k in (
+                    "get_fingerprint",
+                    "list_state",
+                    "get_session",
+                    "approve_dispatch",
+                    "reject_dispatch",
+                    "cancel_dispatch",
+                    "get_preferences",
+                    "save_preferences",
+                    "get_quota",
+                    "refresh_quota",
+                )
+            }
+            self.assertEqual(set(tools), visible | hidden)
+            for name in hidden:
+                self.assertEqual(tools[name].meta, {"ui": {"visibility": ["app"]}})
+            for name in visible:
+                self.assertNotIn("visibility", (tools[name].meta or {}).get("ui", {}))
+            op = tools["open_codex_monitor"]
+            self.assertEqual(op.meta["ui"]["resourceUri"], URI)
+            self.assertEqual(
+                op.meta["com.google.antigravity/ui"]["entrypoints"],
+                [dict(type=t, title="Codex Monitor") for t in ("aux_pane", "global")],
+            )
+            (resource,) = (await client.list_resources()).resources
+            self.assertEqual(str(resource.uri), URI)
+            self.assertEqual(resource.meta, {"ui": {"prefersBorder": False}})
+            self.assertEqual(resource.mimeType, "text/html;profile=mcp-app")
+            (item,) = (await client.read_resource(URI)).contents
+            self.assertEqual(item.mimeType, resource.mimeType)
+            self.assertEqual(item.text, html.read_text())
+            html.write_text("<html>updated</html>")
+            self.assertEqual((await client.read_resource(URI)).contents[0].text, html.read_text())
+            state = await self.call(client, "open_codex_monitor")
+            self.assertIsNone(state["selected_session_key"])
+            self.assertEqual(state["list_state"]["projects"], [])
+            empty_quota = await self.call(client, "app_get_quota")
+            self.assertEqual(state["list_state"]["quota"], empty_quota)
+            self.assertEqual(empty_quota["source"], "unavailable")
+            live_quota = await self.call(client, "app_refresh_quota")
+            self.assertEqual(live_quota["primary"]["remaining_percent"], 86.8)
+            self.assertEqual(await self.call(client, "app_get_quota"), live_quota)
+            proposal = await self.call(client, "propose_codex_dispatch", self.prompt | {
+                "human_summary": "Check that the sample works",
+                "source_conversation": "Fixture checks",
+            })
+            opened = await self.call(client, "open_codex_monitor", {"dispatch_id": proposal["dispatch_id"]})
+            pending, = opened["list_state"]["pending_dispatches"]
+            self.assertEqual(pending["human_summary"], "Check that the sample works")
+            self.assertEqual(pending["source_conversation"], "Fixture checks")
+            prefs = await self.call(client, "app_get_preferences")
+            self.assertEqual(prefs, dict(auto_follow=True, theme_override="system"))
+            await self.call(client, "app_save_preferences", {"auto_follow": False})
+            self.assertTrue(
+                (await client.call_tool("app_save_preferences", {"theme_override": "invalid"})).isError
+            )
+        async with self.connect() as client:
+            self.assertEqual(
+                await self.call(client, "app_save_preferences", {"theme_override": "dark"}),
+                dict(auto_follow=False, theme_override="dark"),
+            )
+            self.assertEqual(
+                json.loads((self.store.data_dir / "preferences.json").read_text()),
+                dict(auto_follow=False, theme_override="dark"),
+            )
+
+    async def test_approval_race_stream_waiter_and_resume(self):
+        async with self.connect() as a, self.connect() as b:
+            self.assertTrue(
+                (
+                    await a.call_tool(
+                        "propose_codex_dispatch", self.prompt | {"sandbox": "danger-full-access"}
+                    )
+                ).isError
+            )
+            proposal = await self.call(a, "propose_codex_dispatch", self.prompt)
+            ident = proposal["dispatch_id"]
+            args = {"dispatch_id": ident}
+            self.assertEqual(proposal["status"], "pending_approval")
+            self.assertFalse((self.base / "invocations").exists())
+            self.assertEqual(
+                (self.store.dispatches / (ident + ".prompt.md")).read_text(), self.prompt["prompt"]
+            )
+            self.assertEqual((await self.waiter(ident, "0"))[0], 124)
+            self.assertEqual((await self.waiter("unknown", "0"))[0], 2)
+            view = await self.call(a, "open_codex_monitor", args)
+            self.assertEqual(view["selected_session_key"], proposal["session_key"])
+            self.assertEqual(view["selected_dispatch_id"], ident)
+            self.assertNotIn("rounds", view["list_state"]["projects"][0]["sessions"][0])
+            self.assertEqual(view["list_state"]["pending_dispatches"][0]["dispatch_id"], ident)
+            self.assertTrue(
+                (await b.call_tool("app_approve_dispatch", args | {"sandbox": "danger-full-access"})).isError
+            )
+            override = args | dict(model="gpt-test", effort="xhigh", sandbox="workspace-write")
+            replies = await asyncio.gather(
+                a.call_tool("app_approve_dispatch", override), b.call_tool("app_approve_dispatch", override)
+            )
+            self.assertCountEqual([r.isError for r in replies], [False, True])
+            running = next(r.structuredContent for r in replies if not r.isError)
+            self.assertEqual(running["status"], "running")
+            for field in ("pid", "started_at", "approved_at", "events_file", "output_file", "stderr_file"):
+                self.assertTrue(running[field])
+            invocations = await self.wait_file("invocations")
+            (invocation,) = [json.loads(line) for line in invocations.read_text().splitlines()]
+            self.assertEqual(invocation["prompt"], self.prompt["prompt"])
+            self.assertEqual(
+                invocation["args"],
+                [
+                    "exec",
+                    "--ignore-user-config",
+                    "--skip-git-repo-check",
+                    "--json",
+                    "-m",
+                    "gpt-test",
+                    "-c",
+                    'model_reasoning_effort="xhigh"',
+                    "-s",
+                    "workspace-write",
+                    "-C",
+                    str(self.base),
+                    "-o",
+                    running["output_file"],
+                    "-",
+                ],
+            )
+            (round_,) = (await self.call(b, "app_get_session", {"session_key": proposal["session_key"]}))[
+                "rounds"
+            ]
+            self.assertEqual(round_["steps"][-1]["status"], "in_progress")
+            self.assertEqual(round_["thread_id"], THREAD)
+            waiting = asyncio.create_task(self.waiter(ident))
+            (self.base / "release").touch()
+            code, done = await waiting
+            self.assertEqual(
+                (code, done["status"], done["exit_code"], done["thread_id"]), (0, "completed", 0, THREAD)
+            )
+            data = await self.call(a, "get_codex_dispatch_result", args)
+            self.assertEqual(
+                [data[n] for n in ("command_count", "web_search_count", "file_change_count")], [1, 1, 1]
+            )
+            self.assertEqual(data["usage"]["cache_hit_rate"], 20)
+            self.assertEqual(data["final_reply"], "verified mock reply")
+            self.assertEqual(Path(data["output_file"]).read_text(), data["final_reply"])
+            listed = await self.call(b, "list_codex_dispatches", {"limit": 1})
+            self.assertEqual(listed["dispatches"][0]["dispatch_id"], ident)
+            new = await self.call(
+                a,
+                "propose_codex_dispatch",
+                self.prompt | dict(resume_session_id=THREAD, prompt="continue", fast_mode=True),
+            )
+            self.assertEqual(new["session_key"], proposal["session_key"])
+            resumed = await self.call(a, "app_approve_dispatch", {"dispatch_id": new["dispatch_id"]})
+            self.assertTrue(resumed["fast_mode"])
+            self.assertEqual((await self.waiter(new["dispatch_id"]))[1]["status"], "completed")
+            args = json.loads(invocations.read_text().splitlines()[-1])["args"]
+            self.assertEqual(
+                args,
+                [
+                    "exec",
+                    "resume",
+                    "--ignore-user-config",
+                    "--skip-git-repo-check",
+                    "--json",
+                    "-m",
+                    "gpt-6-astra",
+                    "-c",
+                    'model_reasoning_effort="high"',
+                    "-c",
+                    'service_tier="priority"',
+                    "-c",
+                    'sandbox_mode="read-only"',
+                    "-o",
+                    resumed["output_file"],
+                    THREAD,
+                    "-",
+                ],
+            )
+            rounds = (await self.call(b, "app_get_session", {"session_key": THREAD}))["rounds"]
+            self.assertEqual([r["round_number"] for r in rounds], [1, 2])
+            self.assertEqual([r["fast_mode"] for r in rounds], [False, True])
+            self.assertEqual([r["prompt"] for r in rounds], [self.prompt["prompt"], "continue"])
+
+    async def test_reject_failure_and_group_cancel(self):
+        async with self.connect() as a, self.connect() as b:
+
+            async def propose(prompt):
+                r = await self.call(a, "propose_codex_dispatch", self.prompt | {"prompt": prompt})
+                return dict(dispatch_id=r["dispatch_id"])
+
+            args = await propose("reject")
+            rejected = await self.call(b, "app_reject_dispatch", args | {"reason": "Needs revision"})
+            self.assertEqual(rejected["status"], "rejected")
+            self.assertEqual((await self.waiter(args["dispatch_id"]))[1]["reject_reason"], "Needs revision")
+            self.assertTrue((await a.call_tool("app_approve_dispatch", args)).isError)
+            self.assertFalse((self.base / "invocations").exists())
+            args = await propose("fail")
+            await self.call(a, "app_approve_dispatch", args)
+            rc, failed = await self.waiter(args["dispatch_id"])
+            self.assertEqual((rc, failed["status"], failed["exit_code"]), (0, "failed", 7))
+            self.assertIn("stderr failure detail", failed["error_message"])
+            args = await propose("resist termination")
+            run = await self.call(a, "app_approve_dispatch", args)
+            child = int((await self.wait_file("child-pid")).read_text())
+            cancel = await self.call(b, "app_cancel_dispatch", args)
+            self.assertEqual(cancel["status"], "cancelled")
+            self.assertEqual((await self.waiter(args["dispatch_id"]))[1]["status"], "cancelled")
+            for _ in range(80):
+                if not alive(dict(pid=child)) and not alive(dict(pid=run["pid"])):
+                    break
+                await asyncio.sleep(0.025)
+            self.assertFalse(alive(dict(pid=child)))
+            self.assertFalse(alive(dict(pid=run["pid"])))
+
+    async def test_restart_reconciliation(self):
+        async with self.connect() as client:
+            for ident, complete in (("dead-success", True), ("dead-partial", False)):
+                proposal = await self.call(
+                    client, "propose_codex_dispatch", self.prompt | dict(objective=ident)
+                )
+                ep = self.store.log_dir / ("codex-reply-" + ident + ".events.jsonl")
+                rows = [dict(type="thread.started", thread_id=THREAD)]
+                if complete:
+                    rows.append(dict(type="turn.completed", usage={}))
+                write_lines(ep, rows)
+                with self.store.transaction():
+                    rec = self.store.record(proposal["dispatch_id"])
+                    rec.update(status="running", pid=2**30, events_file=str(ep))
+                    self.store.write_record(rec)
+        async with self.connect() as client:
+            state = await self.call(client, "app_list_state")
+            self.assertEqual(state["running_count"], 0)
+            for r in self.store.index()["records"].values():
+                self.assertEqual(r["status"], "completed" if r["objective"] == "dead-success" else "failed")
+                self.assertEqual(r["thread_id"], THREAD)
+                self.assertTrue(r["finished_at"])
+                if r["status"] == "failed":
+                    self.assertIn("restart", r["error_message"])
+
+    async def test_running_child_survives_server_restart(self):
+        async with self.connect() as client:
+            proposal = await self.call(client, "propose_codex_dispatch", self.prompt)
+            args = {"dispatch_id": proposal["dispatch_id"]}
+            run = await self.call(client, "app_approve_dispatch", args)
+            await self.wait_file("invocations")
+        self.assertTrue(alive({"pid": run["pid"]}))
+        async with self.connect() as replacement:
+            current = await self.call(replacement, "get_codex_dispatch_result", args)
+            self.assertEqual(current["status"], "running")
+            (self.base / "release").touch()
+            _, done = await self.waiter(args["dispatch_id"])
+            self.assertEqual(done["status"], "completed")
+            self.assertEqual(done["thread_id"], THREAD)
+            self.assertIsNone(done["exit_code"])  # Only the original parent can obtain waitpid status.
+            result = await self.call(replacement, "get_codex_dispatch_result", args)
+            self.assertEqual(result["final_reply"], "verified mock reply")
+
+
+class BundleTests(unittest.TestCase):
+    def test_sdk_host_pane_and_global(self):
+        for mode in ("pane", "global", "global-thread"):
+            with self.subTest(mode=mode):
+                proc = subprocess.run(
+                    ["node", str(ROOT / "tests/ui_host.mjs"), mode],
+                    capture_output=True,
+                    text=True,
+                    timeout=12,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr[-3000:])
+                self.assertEqual(proc.stderr, "")
+
+    def test_self_contained_module(self):
+        html = (ROOT / "ui/app.html").read_text()
+        self.assertLess(len(html.encode()), 1024 * 1024)
+        self.assertIn('<script type="module">', html)
+        self.assertNotRegex(html.lower(), r"<script\s+[^>]*src\s*=|<link\s+[^>]*rel\s*=\s*[\"']stylesheet")
+        self.assertNotIn("/*__INLINE_", html)
+        self.assertIn("app_approve_dispatch", html)
+        self.assertIn("com.google.antigravity/toggle-aux-pane", html)
+
+
+if __name__ == "__main__":
+    unittest.main()

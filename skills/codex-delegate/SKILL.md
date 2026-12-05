@@ -1,0 +1,60 @@
+---
+name: codex-delegate
+description: >-
+  将高难度推理、代码深度审计、复杂调试或架构第二意见通过 Codex Monitor 插件委托给本地
+  OpenAI Codex CLI，经用户可视化一键审批后执行，并由 Antigravity 核验结果、用清晰易懂的
+  大白话向用户汇报。当用户要求让 Codex / GPT 帮忙分析、评审、重构、排查或复核时启用。
+---
+
+# Codex 专家协作工作流（Antigravity × Codex Monitor）
+
+本 Skill 定义了 **Antigravity（项目经理 / 核验 / 大白话翻译）+ OpenAI Codex（按需调用的深度专家后端）** 的两层协作流程，并与 **Codex Monitor** 可视化审批监控面板配合使用。
+
+## 核心规则（严格遵守）
+
+### 1. 额度闸门：严禁未经批准私自触发 Codex
+- **永远不要**在未获得用户明确放行的情况下直接执行 `codex` 命令。
+- 当用户要求咨询 Codex 或委托子任务时，走 **Codex Monitor 可视化审批闭环**：
+  1. **先做好前期调研**：在自己这边先把相关文件读完、本地测试跑完、问题边界理清，再提炼高密度简报（避免把大段探索交给 Codex 浪费订阅额度）。
+  2. **发起待审批派单**：调用 `propose_codex_dispatch(...)`，传入：
+     - `objective`：简短任务标题
+     - `human_summary`：**必填**，用 2–3 句大白话写清楚这次派单请 Codex 做什么、为什么做、预期交付什么（会在 Codex Monitor 总览和审批卡片顶部醒目展示）
+     - `source_conversation`：简短对话标签，方便在全局总览里区分不同对话的进度
+     - `prompt`：完整、高密度的技术指令（见规则 2）
+     - `work_dir`：目标项目根目录的绝对路径
+     - `model` / `effort` / `sandbox` / `fast_mode`：
+       - `sandbox` **默认必须为 `read-only`**；仅当用户明确要求让 Codex 直接修改代码时才选用 `workspace-write`，严禁使用 `danger-full-access`
+       - `effort` 常规用 `high`，极复杂推导/审计可选 `xhigh` / `max`
+       - `fast_mode` 默认 `false`；用户明确要求提速时设为 `true`（用户也可在审批卡片上直接切换）
+     - 可选：`context_summary`、`context_files`、`resume_session_id`（需追问同一 Codex 会话时传入）
+     > `propose_codex_dispatch` 只会落盘生成待审批卡片，**绝对不会**启动 Codex。
+  3. **打开审批面板**：立即调用 `open_codex_monitor(dispatch_id=...)`，在 Antigravity 右侧边栏弹出审批卡片，让用户核对内容、按需微调模型/推理强度/沙箱/Fast Mode，并点击 **「同意并派发给 Codex」** 或 **「拒绝」**。
+  4. **等待完成并拉取结果**：
+     - 当用户在 Codex Monitor 点击同意后，面板会自动向当前对话发送包含 `dispatch_id` 的通知消息。
+     - 收到批准通知后，将等待脚本作为后台任务启动（零轮询循环，等待系统通知完成）：
+       ```bash
+       if [ -x ~/.gemini/config/plugins/codex-monitor/.venv/bin/python3 ]; then
+         ~/.gemini/config/plugins/codex-monitor/.venv/bin/python3 ~/.gemini/config/plugins/codex-monitor/bin/wait_dispatch.py <dispatch_id>
+       else
+         python3 ~/.gemini/config/plugins/codex-monitor/bin/wait_dispatch.py <dispatch_id>
+       fi
+       ```
+       （如果插件安装在当前工作区的 `.agents/plugins/codex-monitor/`，请改用对应路径。）
+     - 脚本结束后，立即调用 `get_codex_dispatch_result(dispatch_id)` 读取完整结果、Token 用量和产物路径。
+
+### 2. 一次讲透的高密度简报（保护订阅额度）
+写给 Codex 的 `prompt` 应简洁精准、一步到位，包含：
+1. 明确的问题陈述与目标；
+2. 已核实的事实、精确文件路径/代码片段、报错日志或复现步骤；
+3. 硬约束与已经尝试过但无效的方案；
+4. 明确要求 Codex：*聚焦最高技术准确度、严谨度与完整度，省去客套寒暄，由主助手负责向用户转述。*
+
+### 3. 先核验，再用大白话汇报
+拿到 `get_codex_dispatch_result` 的结果后：
+- 如果 Codex 给出了代码修改建议、命令或断言，**先在本地核验或交叉检查**（无法当场验证的要明确标出）。
+- 使用与用户一致的语言，按以下结构清晰呈现：
+  1. **一句话结论**
+  2. **大白话解释**（把晦涩技术细节讲人话）
+  3. **注意点与潜在风险**
+  4. **下一步建议**
+  5. **原始档案链接**：附上可点击的 `output_file` 链接与 `thread_id`，方便随时查阅原文或继续追问（`resume_session_id`）。

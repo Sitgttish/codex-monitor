@@ -1,0 +1,18 @@
+{
+  "name": "codex-monitor",
+  "displayName": "Codex Monitor",
+  "description": "Real-time Antigravity × Codex collaboration monitor, 0-token quota dashboard, and one-click dispatch approval panel for Gemini-delegated Codex tasks.",
+  "version": "2.1.0",
+  "author": {
+    "name": "Jianyu Ren",
+    "url": "https://github.com/Sitgttish"
+  },
+  "homepage": "https://github.com/Sitgttish/codex-monitor",
+  "repository": "https://github.com/Sitgttish/codex-monitor",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 Codex Monitor 面板，查看最近的 Codex 派单记录与实时额度",
+    "检查待审批的 Codex 派单并查看实时执行进度",
+    "帮我准备一个只读的 Codex 深度分析任务，发送到 Codex Monitor 等待审批"
+  ]
+}

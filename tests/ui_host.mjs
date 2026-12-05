@@ -1,0 +1,251 @@
+// Exercise the production bundle and its real MCP Apps SDK transport. The host
+// and the few DOM methods MonitorView uses are in-memory test doubles.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
+
+console.debug = () => {};
+const pane = process.argv[2] === 'pane';
+const threadLaunch = process.argv[2] === 'global-thread';
+const globalOverview = !pane && !threadLaunch;
+const elements = new Map();
+const log = [];
+let focused = '';
+class Element {
+  constructor(key) {
+    this.key = key;
+    this.dataset = {};
+    const inlineStyles = new Map();
+    this.style = {
+      get length() { return inlineStyles.size; },
+      item: index => [...inlineStyles.keys()][index],
+      setProperty: (name, val) => { inlineStyles.set(name, val); this.style[name] = val; },
+      removeProperty: name => { inlineStyles.delete(name); delete this.style[name]; },
+    };
+    this.classList = { add() {}, remove() {}, toggle() {} };
+    this.listeners = new Map();
+    this.attributes = new Map();
+  }
+  querySelector(key) { return element(key); }
+  addEventListener(name, fn) { this.listeners.set(name, fn); }
+  setAttribute(name, val) {
+    this.attributes.set(name, val);
+    if (name === 'data-theme') this.dataset.theme = val;
+  }
+  focus() { focused = this.key; }
+  scrollIntoView() {}
+  getBoundingClientRect() { return { height: 700 }; }
+}
+function element(key) {
+  if (!elements.has(key)) elements.set(key, new Element(key));
+  return elements.get(key);
+}
+globalThis.document = { querySelector: element, documentElement: element('html'), body: element('body') };
+globalThis.CSS = { escape: s => s };
+globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
+globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+globalThis.requestAnimationFrame = fn => setImmediate(fn);
+
+let listener;
+const timers = new Map();
+const tick = () => timers.get(800)();
+const quotaTick = () => timers.get(300_000)();
+globalThis.window = {
+  innerWidth: 900, addEventListener: (name, fn) => { if (name === 'message') listener = fn; },
+  removeEventListener() {}, setTimeout: () => 10, clearTimeout() {},
+  clearInterval: ms => timers.delete(ms),
+  setInterval(fn, ms) { assert.ok([800, 300_000].includes(ms)); timers.set(ms, fn); return ms; },
+};
+
+const quota = { available: true, source: 'rollout_snapshot', plan_type: 'prolite', limit_id: 'codex',
+  primary: {label:'周限额（7天）',window_minutes:10080,used_percent:5,remaining_percent:95,resets_at:null},
+  secondary: null, captured_at: '2026-12-03T20:00:00Z' };
+const round = { dispatch_id: 'approved-id', round_number: 1, status: 'pending_approval', prompt: 'technical fixture prompt',
+  objective: 'Check the report', human_summary:'Show what changed in the report', source_conversation:'Report review',
+  prompt_line_count: 1, model: 'gpt-test', effort: 'high', sandbox: 'read-only', work_dir: '/workspace',
+  context_files: [], steps: [], command_count: 0, web_search_count: 0, file_change_count: 0, final_reply: '' };
+const thread = '01234567-1234-7123-8123-0123456789ab';
+const detail = { session_key: 'session/approved-id', thread_id: thread, project_name: 'Report project', work_dir: '/workspace',
+  model: 'gpt-test', sandbox: 'read-only', title: round.objective, status: 'pending_approval', effort: 'high', rounds: [round] };
+const summary = { ...detail, rounds: undefined, updated_at:'', has_pending_approval: true, pending_dispatch_id:round.dispatch_id,
+  human_summary: round.human_summary, source_conversation: round.source_conversation, latest_activity: '等待你审批' };
+const other = { ...summary, session_key:'session/second-id', project_name:'Website project', work_dir:'/web',
+  status:'running', has_pending_approval:false, pending_dispatch_id:null, elapsed_seconds:10 };
+const state = { fingerprint:'a', updated_at:'', pending_dispatches:[], available_models:[],
+  projects: [summary, other].map(session => ({project_name:session.project_name, work_dir:session.work_dir,
+    sessions:[session], session_count:1, pending_count:Number(session.has_pending_approval),
+    running_count:Number(session.status === 'running')})),
+  ...(pane ? {} : {quota}), total_sessions:2, pending_count:1, running_count:1 };
+let inFlight = 0;
+let dispatchInFlight = 0;
+let maximum = 0;
+let waitForDetail = false;
+let waitForQuota = false;
+let quotaFailure = false;
+const prefs = {auto_follow: false, theme_override: 'system'};
+function notify(method, params) {
+  listener({ source: window.parent, data: structuredClone({jsonrpc: '2.0', method, params}) });
+}
+function response(id, result) {
+  listener({ source: window.parent, data: structuredClone({jsonrpc: '2.0', id, result}) });
+}
+function tool(name, args) {
+  switch (name) {
+    case 'app_get_preferences': return prefs;
+    case 'app_save_preferences': return Object.assign(prefs, args);
+    case 'app_list_state': return state;
+    case 'app_get_session':
+      assert.ok([detail.session_key, round.dispatch_id, thread].includes(args.session_key));
+      return detail;
+    case 'app_get_fingerprint': return {fingerprint:state.fingerprint};
+    case 'app_get_quota': return quota;
+    case 'app_refresh_quota': return quotaFailure ? {...quota, error:'offline'} : {
+      ...quota, source:'live_rpc', captured_at:'2026-12-03T20:01:00Z',
+    };
+    case 'app_approve_dispatch': round.status = 'running'; round.pid = 123; return {status:'running'};
+    case 'app_cancel_dispatch': round.status = 'cancelled'; return {status:'cancelled'};
+    case 'app_reject_dispatch': round.status = 'rejected'; return {status:'rejected'};
+    default: assert.fail('Unexpected tool ' + name);
+  }
+}
+
+window.parent = { postMessage: req => {
+  log.push(req);
+  if (req.method === 'ui/initialize') {
+    queueMicrotask(() => response(req.id, {protocolVersion:req.params.protocolVersion, hostInfo:{name:'Test host',version:'1'},
+      hostCapabilities: { serverTools:{}, openLinks:{}, ...(pane ? {message:{text:{}}} : {}) },
+      hostContext: { theme:'dark', styles:{variables:{'--color-text-primary':'#fff'}} }}));
+  } else if (req.method === 'tools/call') {
+    const name = req.params.name;
+    const isDispatchCall = name !== 'app_refresh_quota';
+    inFlight++;
+    if (isDispatchCall) maximum = Math.max(maximum, ++dispatchInFlight);
+    if (name === 'app_get_preferences') {
+      // Host result arrives before preference loading finishes.
+      const args = pane ? {dispatch_id:round.dispatch_id} : threadLaunch ? {thread_id:thread} : {};
+      notify('ui/notifications/tool-input', {arguments:args});
+      notify('ui/notifications/tool-result', {content:[], structuredContent:{
+        selected_dispatch_id:args.dispatch_id, selected_thread_id:args.thread_id,
+        selected_session_key:detail.session_key, list_state:state,
+      }});
+    }
+    setTimeout(() => {
+      inFlight--;
+      if (isDispatchCall) dispatchInFlight--;
+      response(req.id, {content:[{type:'text',text:'ok'}], structuredContent:tool(name, req.params.arguments)});
+    }, waitForDetail && name === 'app_get_session' ? 30 : waitForQuota && name === 'app_refresh_quota' ? 100 : 1);
+  } else if (req.method === 'com.google.antigravity/toggle-aux-pane') {
+    queueMicrotask(() => listener({source:window.parent,data:{jsonrpc:'2.0',id:req.id,error:{code:-32601,message:'Unavailable'}}}));
+  } else if (req.id != null) queueMicrotask(() => response(req.id, {}));
+} };
+
+async function until(predicate) {
+  for (let i = 0; i < 250; i++) { if (predicate()) return; await delay(4); }
+  throw new Error('Timed out, last request was ' + log.at(-1)?.method);
+}
+function click(action, data = {}) {
+  const target = {dataset:{action, ...data}, closest: sel => sel === '[data-action]' ? target : null};
+  element('.cm-shell').listeners.get('click')({target});
+}
+const calls = name => log.filter(r => r.method === 'tools/call' && r.params.name === name);
+const html = readFileSync(new URL('../ui/app.html', import.meta.url),'utf8');
+const js = html.match(/<script type="module">([\s\S]*?)<\/script>/)[1];
+await import('data:text/javascript;base64,' + Buffer.from(js).toString('base64'));
+assert.equal(document.documentElement.dataset.theme,'dark');
+assert.equal(document.documentElement.style['--color-text-primary'],'#fff');
+const timeline = element('.cm-timeline-inner');
+const mode = name => element(`[data-view="${name}"]`).attributes.get('aria-selected');
+assert.equal(calls('app_get_quota').length, pane ? 1 : 0);
+assert.equal(mode(globalOverview ? 'overview' : 'detail'), 'true');
+if (globalOverview) {
+  assert.equal(focused, '');
+  assert.equal(calls('app_get_session').length, 0);
+  assert.match(timeline.innerHTML, /周限额（7天）/);
+  assert.match(timeline.innerHTML, /刷新额度/);
+  assert.match(timeline.innerHTML, /Report project/);
+  assert.match(timeline.innerHTML, /Website project/);
+  assert.match(timeline.innerHTML, /<article[^>]*data-action="select-session"\s+data-session-key="session\/approved-id"/);
+  assert.equal(calls('app_refresh_quota').length, 0);
+  click('refresh-quota');
+  await until(() => element('.cm-toast').textContent === '额度已实时校准');
+  assert.equal(calls('app_refresh_quota').length, 1);
+  assert.match(timeline.innerHTML, /实时校准/);
+  quotaFailure = true;
+  click('refresh-quota');
+  await until(() => element('.cm-toast').textContent === '已显示可用额度，校准或缓存未完成');
+  assert.match(timeline.innerHTML, /本地快照/);
+  quotaFailure = false;
+  waitForQuota = true;
+  const polls = calls('app_get_fingerprint').length;
+  quotaTick();
+  quotaTick();
+  tick();
+  await until(() => calls('app_get_fingerprint').length === polls + 1 && dispatchInFlight === 0);
+  assert.equal(inFlight, 1, 'The fingerprint poll must complete during quota calibration');
+  await until(() => inFlight === 0);
+  assert.equal(calls('app_refresh_quota').length, 3);
+  click('select-session', {sessionKey:detail.session_key, dispatchId:round.dispatch_id});
+  await until(() => timeline.innerHTML.includes('cm-human-summary') && focused.includes('approved-id'));
+  assert.equal(mode('detail'), 'true');
+}
+assert.ok(focused.includes('approved-id'));
+assert.equal(calls('app_get_session').at(-1).params.arguments.session_key,threadLaunch ? detail.session_key : round.dispatch_id);
+assert.match(timeline.innerHTML,/cm-approval-card/);
+assert.match(timeline.innerHTML,/Show what changed in the report/);
+assert.match(timeline.innerHTML,/Report review/);
+assert.match(timeline.innerHTML,/cm-tech-prompt-drawer/);
+assert.doesNotMatch(timeline.innerHTML,/technical fixture prompt/);
+click('toggle-tech-prompt', {dispatchId:round.dispatch_id});
+assert.match(timeline.innerHTML,/technical fixture prompt/);
+click('toggle-tech-prompt', {dispatchId:round.dispatch_id});
+assert.doesNotMatch(timeline.innerHTML,/technical fixture prompt/);
+click('toggle-theme');
+await until(() => document.documentElement.dataset.themeSource === 'manual');
+assert.equal(document.documentElement.dataset.theme, 'light');
+assert.equal(document.documentElement.style['--color-text-primary'], undefined);
+click('toggle-theme');
+await until(() => document.documentElement.dataset.themeSource === 'host');
+assert.equal(document.documentElement.style['--color-text-primary'], '#fff');
+const nLists = calls('app_list_state').length;
+const nDetails = calls('app_get_session').length;
+const nFingerprints = calls('app_get_fingerprint').length;
+tick(); tick(); tick();
+await until(() => calls('app_get_fingerprint').length === nFingerprints + 1 && inFlight === 0);
+assert.equal(calls('app_list_state').length,nLists);
+await delay(1);
+state.fingerprint = 'b';
+waitForDetail = true;
+tick();
+await until(() => calls('app_list_state').length === nLists + 1);
+tick();
+await until(() => inFlight === 0 && calls('app_get_session').length === nDetails + 1);
+assert.match(timeline.innerHTML,/data-draft-field="fastMode"/);
+assert.doesNotMatch(timeline.innerHTML,/cm-fast-pill/);
+timeline.listeners.get('change')({target:{dataset:{draftField:'fastMode',draftId:round.dispatch_id},value:'on'}});
+assert.match(timeline.innerHTML,/cm-fast-pill/);
+click('approve-dispatch',{dispatchId:round.dispatch_id});
+await until(() => pane ? log.some(r=>r.method==='ui/message') : element('.cm-toast').textContent?.includes('全局视图'));
+assert.equal(calls('app_approve_dispatch').length, 1);
+assert.equal(calls('app_approve_dispatch').at(-1).params.arguments.fast_mode, true);
+if (pane) {
+  const msg = log.find(r=>r.method==='ui/message').params;
+  assert.equal(msg.role,'user');
+  assert.match(msg.content[0].text,/已在 Codex Monitor 批准派单 approved-id（模型 gpt-test \/ high \/ read-only · Fast Mode）/);
+}
+click('cancel-dispatch',{dispatchId:round.dispatch_id});
+await until(() => element('.cm-toast').textContent === '已发送停止信号');
+click('open-file',{filePath:'/tmp/a b#?.md'});
+await until(() => element('.cm-toast').textContent === '当前视图无法打开此文件');
+assert.deepEqual(log.find(r=>r.method==='com.google.antigravity/toggle-aux-pane').params,
+  {tabType:'fileView',uri:'file:///tmp/a%20b%23%3F.md'});
+round.status = 'pending_approval';
+notify('ui/notifications/tool-result',{content:[],structuredContent:{selected_dispatch_id:'approved-id',list_state:state}});
+await until(() => element('.cm-timeline-inner').innerHTML.includes('cm-approval-card'));
+click('toggle-reject',{dispatchId:round.dispatch_id});
+element('.cm-timeline-inner').listeners.get('input')({target:{dataset:{draftField:'rejectReason',draftId:round.dispatch_id},value:'revise'}});
+click('confirm-reject',{dispatchId:round.dispatch_id});
+await until(() => calls('app_reject_dispatch').length && (pane ? log.filter(r=>r.method==='ui/message').length===2 : element('.cm-toast').textContent==='已拒绝派单'));
+assert.equal(calls('app_reject_dispatch').at(-1).params.arguments.reason, 'revise');
+if (pane) assert.match(log.filter(r=>r.method==='ui/message').at(-1).params.content[0].text,/拒绝派单 approved-id。原因：revise/);
+else assert.equal(log.filter(r=>r.method==='ui/message').length,0);
+assert.equal(maximum,1);
