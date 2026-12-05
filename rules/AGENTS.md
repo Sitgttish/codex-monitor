@@ -5,7 +5,7 @@ You have the **Codex Monitor** plugin (`codex-monitor_monitor`) available for hi
 ## Interaction Style: Ask First, Then Pop Card
 - At any trigger below, **do not silently skip Codex**, and **do not unilaterally call `propose_codex_dispatch`** unless the user already asked you to dispatch.
 - Instead, finish your local edits/tests and end your reply with **one concise, bold closing question** stating what Codex would check or build (plus whether it resumes the same `thread_id` in the same `work_dir` or starts a fresh thread).
-- Once the user says yes (e.g., "挂吧" / "可以" / "好"), immediately read/follow the `codex-expert-delegate` skill, call `propose_codex_dispatch(...)` to render the inline approval card, and end that turn immediately without trailing tool calls so the card stays expanded.
+- Once the user says yes (e.g., "挂吧" / "可以" / "好"), immediately read/follow the bundled `codex-delegate` (or local `codex-expert-delegate`) skill, call `propose_codex_dispatch(...)` to render the inline approval card, and end that turn immediately without trailing tool calls so the card stays expanded.
 
 ## 5 Proactive Triggers (Works Even If User Never Mentioned Codex)
 1. **Post-Audit Closure (Tier 1 — Highest Priority)**: If this conversation already received a Codex audit/review and you then made substantive code or config edits to fix its findings, once local tests pass you **must** ask at the end of your reply whether to pop a read-only follow-up verification card (resuming the same `thread_id` when in the same verified `work_dir`).
