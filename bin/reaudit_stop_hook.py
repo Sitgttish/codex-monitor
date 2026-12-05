@@ -106,13 +106,13 @@ TIER2_SINGLE_FILE_LINES = 60
 TIER2_MULTI_FILE_COUNT = 3
 TIER2_MULTI_FILE_LINES = 25
 
-MAX_DIFF_LINES = 4000
+MAX_DIFF_LINES = 400
 MAX_JSONL_LINE_BYTES = 8 * 1024 * 1024
 DEFAULT_DEADLINE_SECONDS = 3.2
 
 DELTA_RESULT_RE = re.compile(r"\(\+(\d+)/-(\d+)\s+lines?\)")
 SAVED_OUTPUT_LINE_RE = re.compile(r"(?:^|\n)The output was large and was saved to:\s*(file://[^\s]+)")
-HEADER_KV_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*?)\s*$")
+HEADER_KV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*?)\s*$")
 
 NEGATED_OPT_OUT_RE = re.compile(
     r"(?:"
@@ -125,9 +125,9 @@ NEGATED_OPT_OUT_RE = re.compile(
 OPT_OUT_RE = re.compile(
     r"(?:"
     r"(?:不用|不需要|不必|别|不要|跳过|免去|先别|先不用|暂不|不找|不挂).{0,8}(?:复审|再审|审计|二轮|派单|挂单|审批卡|找\s*codex|调\s*codex|用\s*codex|codex)"
-    r"|\bskip\s+(?:the\s+|a\s+|any\s+)?(?:codex\s+)?(?:re-?audit|audit|follow-?up\s+audit|verification)\b"
+    r"|\bskip\s+(?:the\s+|a\s+|any\s+)?(?:codex\s+)?(?:re-?audit|audit|follow-?up\s+audit|review|verification)\b"
     r"|\bskip\s+codex\b"
-    r"|\bno\s+(?:need\s+(?:for\s+)?)?(?:a\s+|the\s+)?(?:codex\s+)?(?:re-?audit|audit|follow-?up\s+audit)\b"
+    r"|\bno\s+(?:need\s+(?:for\s+)?)?(?:a\s+|the\s+)?(?:codex\s+)?(?:re-?audit|audit|follow-?up\s+audit|review)\b"
     r"|\bno\s+codex\b"
     r"|\b(?:don'?t|do\s+not)\s+(?:ask|call|use|dispatch|run|bother(?:\s+with)?|consult)\s+(?:for\s+)?(?:a\s+|the\s+)?codex\b"
     r")",
@@ -140,13 +140,14 @@ SHORT_DECLINE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Audit/review/verification offer (explicitly excludes implementation offers like "让 Codex 实现导出功能").
+# Audit/review/verification offer (requires audit/Codex-review intent; excludes generic "check logs" or declarative remarks).
 AUDIT_OFFER_RE = re.compile(
     r"(?:"
-    r"(?:要不要|是否|需不需要|需要|可以|可否|想不想).{0,32}(?:复审|二轮|再审|闭合核验|首轮审计|代码审计|安全审计|红队评审|审批卡|挂一张.{0,12}(?:复审|审计|核验|评审)|codex.{0,16}(?:复审|再审|审计|评审|复核|把关|红队|看一眼|看一下|过一遍|查一下|审一下|核验))"
+    r"(?:要不要|是否|需不需要|可否|想不想).{0,32}(?:复审|二轮|再审|闭合核验|首轮审计|代码审计|安全审计|红队评审|审批卡|挂一张.{0,12}(?:复审|审计|核验|评审)|codex.{0,16}(?:复审|再审|审计|评审|复核|把关|红队|看一眼|看一下|过一遍|查一下|审一下|核验))"
     r"|(?:codex.{0,22}(?:复审|再审|审计|评审|复核|把关|红队|看一眼|看一下|过一遍|查一下|审一下|核验|audit|review|check|look)|(?:复审|再审|首轮审计|代码审计|安全审计|闭合核验|审批卡|挂单|挂一张|弹卡).{0,22}codex).{0,28}[？?]"
     r"|(?:挂一张|挂个单|挂单|弹卡|审批卡).{0,24}(?:复审|审计|核验|评审).{0,16}[？?]"
-    r"|\b(?:would\s+you\s+like|do\s+you\s+want|want\s+me\s+to|want\s+codex\s+to|shall\s+i|should\s+i|should\s+codex|whether\s+to|like\s+me\s+to)\b.{0,48}\b(?:re-?audit|first-?pass\s+audit|audit|review|check|verify|verification\s+(?:card|dispatch|audit)|take\s+(?:a|another)\s+look|look\s+(?:over|at))\b"
+    r"|\b(?:would\s+you\s+like|do\s+you\s+want|want\s+me\s+to|shall\s+i|should\s+i|whether\s+to|like\s+me\s+to)\b.{0,48}\b(?:codex.{0,24}(?:audit|re-?audit|review|check|verify|look)|re-?audit|first-?pass\s+audit|verification\s+(?:card|dispatch|audit))\b"
+    r"|\b(?:want\s+codex\s+to|should\s+codex)\b.{0,32}\b(?:audit|re-?audit|review|check|verify|take\s+(?:a|another)\s+look|look\s+(?:over|at))\b"
     r"|\b(?:codex\s+(?:audit|re-?audit|review|verification|check)|re-?audit|first-?pass\s+audit)\b.{0,32}\?"
     r")",
     re.IGNORECASE | re.DOTALL,
@@ -356,13 +357,17 @@ def _bounded_diff_lines(old_text: str, new_text: str) -> int:
         sm = difflib.SequenceMatcher(None, old_mid, new_mid, autojunk=False)
         return sum(max(i2 - i1, j2 - j1) for tag, i1, i2, j1, j2 in sm.get_opcodes() if tag != "equal")
 
-    # Fast O(N) fallback for huge middle regions: multiset diff, or positional diff on pure reorders.
+    # Fast O(N) fallback for large middle regions: max of line multiset diff and adjacent bigram order diff.
     c_old = Counter(old_mid)
     c_new = Counter(new_mid)
     multiset_diff = max(sum((c_new - c_old).values()), sum((c_old - c_new).values()))
-    if multiset_diff > 0:
-        return multiset_diff
-    return sum(1 for a, b in zip(old_mid, new_mid) if a != b) + abs(len(old_mid) - len(new_mid))
+    if len(old_mid) >= 2 and len(new_mid) >= 2:
+        p_old = Counter(zip(old_mid, old_mid[1:]))
+        p_new = Counter(zip(new_mid, new_mid[1:]))
+        bigram_diff = max(sum((p_new - p_old).values()), sum((p_old - p_new).values()))
+    else:
+        bigram_diff = sum(1 for a, b in zip(old_mid, new_mid) if a != b) + abs(len(old_mid) - len(new_mid))
+    return max(multiset_diff, bigram_diff)
 
 
 def _parse_reported_delta(result_content: str) -> int | None:
@@ -810,8 +815,6 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
 
                 if step_type == "SYSTEM_MESSAGE":
                     content = str(step.get("content") or "")
-                    if _is_unattended_envelope(content):
-                        return {}
                     system_events.append(
                         {
                             "row": row_pos,
@@ -826,8 +829,6 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
                 if step_type == "USER_INPUT":
                     current_planner = None
                     content = str(step.get("content") or "")
-                    if _is_unattended_envelope(content):
-                        return {}
                     user_events.append(
                         {
                             "row": row_pos,
@@ -922,8 +923,8 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
         if not ev["content_truncated"]:
             return (ev["content"], True)
         row = _valid_full_row(ev, "content")
-        if row is not None and row.get("content") is not None:
-            return (str(row["content"]), True)
+        if row is not None and isinstance(row.get("content"), str):
+            return (row["content"], True)
         return (ev["content"], False)
 
     def _resolved_tool_calls(pe: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
@@ -934,12 +935,11 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
             return ([tc for tc in row["tool_calls"] if isinstance(tc, dict)], True)
         return (pe["compact_tcs"], False)
 
-    # Check anti-recursion on recovered full user/system envelopes too.
+    # Check anti-recursion on all user/system envelopes AFTER full-text recovery.
     for ev in user_events + system_events:
-        if ev["content_truncated"]:
-            full_txt, ok = _resolved_text(ev)
-            if ok and _is_unattended_envelope(full_txt):
-                return {}
+        resolved_txt, _ = _resolved_text(ev)
+        if _is_unattended_envelope(resolved_txt):
+            return {}
 
     # Verify closing reply of the current turn FIRST (cheap brake; fail open if truncated & unrecoverable).
     current_turn_planners = [pe for pe in planner_events if pe["row"] > last_user_row]
@@ -956,7 +956,6 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
     last_codex_completed_row = -1
     last_codex_propose_row = -1
     codex_proposed_or_rejected = False
-    anonymous_completion_seq = 0
 
     for pe in planner_events:
         tcs, from_full = _resolved_tool_calls(pe)
@@ -977,16 +976,12 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
                 r_content, _ = _resolved_text(gr)
                 disp_status, resp_id = _extract_dispatch_header(r_content, transcript_path)
                 req_id = _extract_requested_dispatch_id(tc, from_full=from_full)
-                if req_id and resp_id and req_id != resp_id:
+                if not req_id or not resp_id or req_id != resp_id:
                     continue
                 if disp_status == "completed":
-                    effective_id = resp_id or req_id
-                    if not effective_id:
-                        anonymous_completion_seq += 1
-                        effective_id = f"__anon_{anonymous_completion_seq}"
                     # Only advance completion boundary on the FIRST time this completed dispatch is read.
-                    if effective_id not in seen_completed_ids:
-                        seen_completed_ids[effective_id] = gr["row"]
+                    if resp_id not in seen_completed_ids:
+                        seen_completed_ids[resp_id] = gr["row"]
                         last_codex_completed_row = max(last_codex_completed_row, gr["row"])
                 elif disp_status == "rejected":
                     codex_proposed_or_rejected = True
@@ -1008,10 +1003,12 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
             p_cursor += 1
 
         prev_offer = False
+        prev_offer_uncertain = False
         if idx > 0 and prev_last_planner is not None and prev_last_planner["row"] > explicit_users[idx - 1]["row"]:
             prev_text, prev_ok = _resolved_text(prev_last_planner)
             if not prev_ok:
                 unverifiable_history_for_tier2 = True
+                prev_offer_uncertain = True
             elif _is_closing_audit_offer(prev_text):
                 prev_offer = True
                 prior_first_pass_offered = True
@@ -1024,6 +1021,9 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
         elif _is_user_opt_out(u_text, after_offer=prev_offer):
             any_opt_out = True
             last_opt_out_row = u_row
+        elif prev_offer_uncertain and last_codex_completed_row >= 0 and u_row > last_codex_completed_row:
+            if SHORT_DECLINE_RE.match(_normalize_quotes(re.sub(r"</?USER_REQUEST>", "", u_text)).strip()):
+                unverifiable_opt_out_after_audit = True
 
     # Also evaluate lastUserInput contextually against the immediately preceding turn's closing reply.
     if last_user_input:
@@ -1074,7 +1074,8 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
                 norm = _normalize_path(raw_path, workspace_root)
                 if not _is_substantive_code_path(norm, exclude_styles=True):
                     continue
-                if _is_known_zero_edit(tname, args, gr["content"], from_full=from_full):
+                gr_text, _ = _resolved_text(gr)
+                if _is_known_zero_edit(tname, args, gr_text, from_full=from_full):
                     continue
                 if norm not in seen_t1:
                     seen_t1.add(norm)
@@ -1136,10 +1137,11 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
                 continue
 
             remaining_for_single = max(1, TIER2_SINGLE_FILE_LINES - tier2_changed_lines)
+            gr_text, _ = _resolved_text(gr)
             delta, diff_timed_out = _estimate_changed_lines(
                 tname,
                 args,
-                gr["content"],
+                gr_text,
                 from_full=from_full,
                 deadline=deadline,
                 early_stop_at=remaining_for_single,

@@ -1289,7 +1289,7 @@ class ReauditGuardTests(unittest.TestCase):
                 "tool_calls": [
                     {
                         "name": "call_mcp_tool",
-                        "args": {"ServerName": '"codex-monitor_monitor"', "ToolName": '"get_codex_dispatch_result"'},
+                        "args": {"ServerName": '"codex-monitor_monitor"', "ToolName": '"get_codex_dispatch_result"', "Arguments": '{"dispatch_id":"d1"}'},
                     }
                 ],
             },
@@ -1692,7 +1692,7 @@ class ReauditGuardTests(unittest.TestCase):
         t_t1_retain = self._write_transcript(
             [
                 {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "审一下"},
-                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": '"codex-monitor_monitor"', "ToolName": '"get_codex_dispatch_result"'}}]},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": '"codex-monitor_monitor"', "ToolName": '"get_codex_dispatch_result"', "Arguments": '{"dispatch_id":"d1"}'}}]},
                 self._done(2, self._completed_result_content()),
                 {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "已读完结果，要不要之后复审？"},
                 {"step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "不用了"},
@@ -1987,7 +1987,7 @@ class ReauditGuardTests(unittest.TestCase):
         self.assertEqual(hook_mod._bounded_diff_lines("\n".join(rep_300), "\n".join(rep_300_at_101)), 1)
         rev_2500_old = "\n".join(f"u_{i}" for i in range(2500))
         rev_2500_new = "\n".join(f"u_{2499 - i}" for i in range(2500))
-        self.assertEqual(hook_mod._bounded_diff_lines(rev_2500_old, rev_2500_new), 2500)
+        self.assertGreaterEqual(hook_mod._bounded_diff_lines(rev_2500_old, rev_2500_new), 2499)
 
         batch_100 = [{"Target": "\n".join(rep_300), "Replacement": "\n".join(rep_300_at_101)} for _ in range(100)]
         t_batch_100 = self._write_transcript(
@@ -2082,6 +2082,101 @@ class ReauditGuardTests(unittest.TestCase):
         self.assertEqual(out_rebuilt.get("decision"), "continue")
         self.assertNotIn("\u0085", out_rebuilt.get("reason", ""))
         self.assertNotIn("\u202e", out_rebuilt.get("reason", ""))
+
+        # Round-3 final pinpoint checks:
+        # (a) "Should I check the build logs?" and declarative "现在可以使用审批卡了。" must NOT suppress Tier 2.
+        for benign_prev in ("Should I check the build logs?", "现在可以使用审批卡了。"):
+            t_bp = self._write_transcript(
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "看一下状态"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "content": benign_prev},
+                    {"step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "写模块"},
+                    {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/m.py", "Content": big_module}}]},
+                    self._done(4, "Created file."),
+                    {"step_index": 5, "type": "PLANNER_RESPONSE", "content": "写完了。"},
+                ]
+            )
+            self.assertEqual(
+                self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_bp)}).get("decision"),
+                "continue",
+                benign_prev,
+            )
+        # (b) "Please skip the review" suppresses Tier 2; missing request dispatch_id does NOT arm Tier 1.
+        t_skip_rev = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Please skip the review."},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/m.py", "Content": big_module}}]},
+                self._done(2, "Created file."),
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "Done."},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_skip_rev)}),
+            {},
+        )
+        t_no_req_id = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "查一下"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": '"codex-monitor_monitor"', "ToolName": '"get_codex_dispatch_result"'}}]},
+                self._done(2, self._completed_result_content("d1")),
+                {"step_index": 3, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "改一行"},
+                {"step_index": 4, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": '"/repo/a.py"'}}]},
+                self._done(5, "Made 1 replacement (+1/-1 lines)."),
+                {"step_index": 6, "type": "PLANNER_RESPONSE", "content": "改完。"},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_no_req_id)}),
+            {},
+        )
+        # (c) 1,800x1,800 alternating lines finishes fast (< 0.5s); reversed 2,500 lines + 1 value change stays > 2000.
+        alt_old = "\n".join(f"shared_{i}" if i % 2 == 0 else f"old_{i}" for i in range(1800))
+        alt_new = "\n".join(f"shared_{i}" if i % 2 == 0 else f"new_{i}" for i in range(1800))
+        t0 = time.monotonic()
+        self.assertGreaterEqual(hook_mod._bounded_diff_lines(alt_old, alt_new), 900)
+        self.assertLess(time.monotonic() - t0, 0.5)
+        rev_plus_one = [f"u_{2499 - i}" for i in range(2500)]
+        rev_plus_one[10] = "u_replaced"
+        self.assertGreaterEqual(hook_mod._bounded_diff_lines(rev_2500_old, "\n".join(rev_plus_one)), 2000)
+        # (d) Indented YAML allow_codex_escalation under example: stays suppressed; recovered non-string content: [] fails open; full GENERIC delta triggers Tier 2.
+        t_indented_yaml = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "source: agentbridge\nexample:\n  allow_codex_escalation: true\n\nfix bug"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/m.py", "Content": big_module}}]},
+                self._done(2, "Created file."),
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "Done."},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_indented_yaml)}),
+            {},
+        )
+        t_list_content = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "写模块"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/m.py", "Content": big_module}}]},
+                self._done(2, "Created file."),
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "truncated_fields": ["content"], "content": "写完..."},
+            ],
+            full_rows=[{"step_index": 3, "type": "PLANNER_RESPONSE", "content": []}],
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_list_content)}),
+            {},
+        )
+        t_full_gr_delta = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "覆写大文件"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/m.py", "Overwrite": True, "Content": "x = 1"}}]},
+                self._done(2, "Overwrote file...", truncated_fields=["content"]),
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "完成。"},
+            ],
+            full_rows=[self._done(2, "Overwrote /repo/m.py (+1/-80 lines).")],
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_full_gr_delta)}).get("decision"),
+            "continue",
+        )
 
 
 if __name__ == "__main__":
