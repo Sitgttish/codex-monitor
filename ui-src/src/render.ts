@@ -231,7 +231,7 @@ export class MonitorView {
   private expandedPrompts = new Set<string>();
   private expandedTechPrompts = new Set<string>();
   private expandedCommands = new Set<string>();
-  private collapsedExecs = new Set<string>();
+  private expandedExecs = new Set<string>();
   private drafts = new Map<string, PendingDraft>();
   private busyDispatches = new Set<string>();
   private toastTimer: number | null = null;
@@ -462,8 +462,8 @@ export class MonitorView {
         }
         case 'toggle-exec': {
           const id = target.dataset.dispatchId ?? '';
-          if (this.collapsedExecs.has(id)) this.collapsedExecs.delete(id);
-          else this.collapsedExecs.add(id);
+          if (this.expandedExecs.has(id)) this.expandedExecs.delete(id);
+          else this.expandedExecs.add(id);
           this.renderMain(false);
           break;
         }
@@ -1521,14 +1521,16 @@ export class MonitorView {
             <span class="cm-approval-hint">${
               !this.canNotifyConversation
                 ? '全局视图模式 · 批准后后台启动 Codex（原对话有后台监听会自动唤醒，否则可复制回执）'
-                : this.surface === 'pane' &&
-                    ((this.boundDispatchId && round.dispatch_id !== this.boundDispatchId) ||
-                      (!this.boundDispatchId &&
-                        this.boundSessionKey &&
-                        this.currentSession &&
-                        this.currentSession.session_key !== this.boundSessionKey))
-                  ? '跨会话浏览模式 · 为防串台不会发往当前对话，批准后可复制回执或等后台监听'
-                  : '此审批由本地 UI 触发 · 批准后自动通知当前对话'
+                : this.surface === 'pane' && !this.boundDispatchId && !this.boundSessionKey
+                  ? '通用面板模式 · 批准后后台启动 Codex（可点击复制回执发回对应对话）'
+                  : this.surface === 'pane' &&
+                      ((this.boundDispatchId && round.dispatch_id !== this.boundDispatchId) ||
+                        (!this.boundDispatchId &&
+                          this.boundSessionKey &&
+                          this.currentSession &&
+                          this.currentSession.session_key !== this.boundSessionKey))
+                    ? '跨会话浏览模式 · 为防串台不会发往当前对话，批准后可复制回执或等后台监听'
+                    : '此审批由本地 UI 触发 · 批准后自动通知当前对话'
             }</span>
             <div class="cm-approval-btns">
               <button type="button" class="cm-btn cm-btn-reject"
@@ -1549,7 +1551,7 @@ export class MonitorView {
   }
 
   private renderDispatchedRound(round: DispatchRound): string {
-    const execCollapsed = this.collapsedExecs.has(round.dispatch_id);
+    const execExpanded = this.expandedExecs.has(round.dispatch_id);
     const busy = this.busyDispatches.has(round.dispatch_id);
     const summaryHtml = this.renderHumanSummaryBlock(round);
     const hasHumanSummary = Boolean(summaryHtml);
@@ -1648,16 +1650,18 @@ export class MonitorView {
                     </span>
                     <span class="cm-exec-summary-right">
                       ${tokenPill}
-                      <span>${execCollapsed ? ICONS.chevronRight : ICONS.chevronDown}</span>
+                      <span>${execExpanded ? ICONS.chevronDown : ICONS.chevronRight}</span>
                     </span>
                   </button>
                   ${
-                    execCollapsed
-                      ? ''
-                      : `<div class="cm-exec-body">
+                    execExpanded
+                      ? `<div class="cm-exec-body">
                           ${stepsHtml || `<div class="cm-step-note">Codex 已启动，正在等待首条输出事件...</div>`}
                           ${round.error_message ? `<div class="cm-error-banner">${escapeHtml(round.error_message)}</div>` : ''}
                         </div>`
+                      : round.error_message
+                        ? `<div class="cm-exec-body"><div class="cm-error-banner">${escapeHtml(round.error_message)}</div></div>`
+                        : ''
                   }
                 </div>`
               : ''
@@ -1671,7 +1675,11 @@ export class MonitorView {
                   </div>
                   <div class="cm-reply-body">${replyHtml(round.final_reply)}${
                     round.final_reply_truncated
-                      ? `<div class="cm-step-note" style="margin-top:8px">内容超过 40 KiB 已截断，请点击下方「打开原始报告」查看完整原文。</div>`
+                      ? `<div class="cm-step-note" style="margin-top:8px">${
+                          round.output_file
+                            ? '内容超过 40 KiB 已截断，请点击下方「打开原始报告」查看完整原文。'
+                            : '内容已截断，此处仅展示预览片段。'
+                        }</div>`
                       : ''
                   }</div>
                   <div class="cm-reply-foot">

@@ -8,11 +8,12 @@ console.debug = () => {};
 const argMode = process.argv[2] || 'global';
 const pane = argMode === 'pane';
 const paneCross = argMode === 'pane-cross-session';
+const paneUnbound = argMode === 'pane-unbound';
 const inline = argMode === 'inline';
 const inlineSafety = argMode === 'inline-safety';
 const threadLaunch = argMode === 'global-thread';
-const globalOverview = !pane && !paneCross && !inline && !inlineSafety && !threadLaunch;
-const hasMessage = pane || paneCross || inline || inlineSafety;
+const globalOverview = !pane && !paneCross && !paneUnbound && !inline && !inlineSafety && !threadLaunch;
+const hasMessage = pane || paneCross || paneUnbound || inline || inlineSafety;
 const elements = new Map();
 const log = [];
 let focused = '';
@@ -46,6 +47,9 @@ function element(key) {
   return elements.get(key);
 }
 globalThis.document = { querySelector: element, documentElement: element('html'), body: element('body') };
+if (inline || inlineSafety) {
+  document.documentElement.dataset.bootSurface = 'inline';
+}
 globalThis.CSS = { escape: s => s };
 globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
 globalThis.ResizeObserver = class { observe() {} disconnect() {} };
@@ -151,8 +155,7 @@ window.parent = { postMessage: req => {
     if (name === 'app_get_preferences') {
       // Host result arrives before preference loading finishes.
       if (inlineSafety) {
-        // Proposal input arrives without tool-result yet; must stay loading and never show other pending dispatches.
-        notify('ui/notifications/tool-input', {arguments:{objective:round.objective, prompt:round.prompt, work_dir:round.work_dir}});
+        // Withhold BOTH tool-input and tool-result until after initial startup completes!
       } else if (inline) {
         notify('ui/notifications/tool-input', {arguments:{objective:round.objective, prompt:round.prompt, work_dir:round.work_dir}});
         notify('ui/notifications/tool-result', {content:[], structuredContent:{
@@ -197,12 +200,15 @@ const timeline = element('.cm-timeline-inner');
 const mode = name => element(`[data-view="${name}"]`).attributes.get('aria-selected');
 
 if (inlineSafety) {
-  assert.equal(timers.has(300_000), false, 'Inline card must not schedule 5-minute quota refreshes');
+  assert.equal(timers.has(300_000), false, 'Inline boot must never schedule 5-minute quota refreshes');
+  assert.equal(calls('app_get_session').length, 0, 'Pre-input inline card must never fetch unrelated sessions');
   assert.doesNotMatch(timeline.innerHTML, /cm-approval-card/);
   assert.doesNotMatch(timeline.innerHTML, /other-pending-id/);
   assert.match(timeline.innerHTML, /正在生成待审批派单/);
   click('quota-pill');
   assert.equal(mode('detail'), 'true', 'Inline quota pill must not navigate to overview');
+  notify('ui/notifications/tool-input', {arguments:{objective:round.objective, prompt:round.prompt, work_dir:round.work_dir}});
+  assert.doesNotMatch(timeline.innerHTML, /cm-approval-card/);
   notify('ui/notifications/tool-result', {isError: true, content: [{type:'text', text:'Cross-dir rejected'}]});
   await until(() => timeline.innerHTML.includes('Cross-dir rejected'));
   assert.doesNotMatch(timeline.innerHTML, /cm-approval-card/);
@@ -210,6 +216,15 @@ if (inlineSafety) {
   await until(() => timeline.innerHTML.includes('User aborted'));
   assert.doesNotMatch(timeline.innerHTML, /cm-approval-card/);
   assert.equal(calls('app_approve_dispatch').length, 0);
+  process.exit(0);
+}
+
+if (paneUnbound) {
+  await until(() => timeline.innerHTML.includes('approved-id'));
+  assert.match(timeline.innerHTML, /通用面板模式/);
+  click('approve-dispatch', {dispatchId: round.dispatch_id});
+  await until(() => calls('app_approve_dispatch').length === 1 && timeline.innerHTML.includes('cm-notice-banner'));
+  assert.equal(log.filter(r => r.method === 'ui/message').length, 0, 'Unbound pane must not auto-message host chat');
   process.exit(0);
 }
 
@@ -304,6 +319,12 @@ click('approve-dispatch',{dispatchId:round.dispatch_id});
 await until(() => hasMessage ? log.some(r=>r.method==='ui/message') : element('.cm-toast').textContent?.includes('全局视图'));
 assert.equal(calls('app_approve_dispatch').length, 1);
 assert.equal(calls('app_approve_dispatch').at(-1).params.arguments.fast_mode, true);
+// Running execution steps must be collapsed by default and expand only on explicit click.
+assert.doesNotMatch(timeline.innerHTML, /cm-exec-body/);
+click('toggle-exec', {dispatchId: round.dispatch_id});
+assert.match(timeline.innerHTML, /cm-exec-body/);
+click('toggle-exec', {dispatchId: round.dispatch_id});
+assert.doesNotMatch(timeline.innerHTML, /cm-exec-body/);
 if (hasMessage) {
   const msg = log.find(r=>r.method==='ui/message').params;
   assert.equal(msg.role,'user');

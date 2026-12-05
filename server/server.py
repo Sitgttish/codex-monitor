@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import os
+import shlex
 import sys
 from pathlib import Path
 
@@ -18,9 +19,10 @@ from server.store import Store, pick
 
 ROOT = Path(__file__).resolve().parents[1]
 URI = "ui://codex-monitor/app.html"
+INLINE_URI = "ui://codex-monitor/inline.html"
 MIME = "text/html;profile=mcp-app"
 APP = {"ui": {"visibility": ["app"]}}
-INLINE = {"ui": {"resourceUri": URI}}
+INLINE = {"ui": {"resourceUri": INLINE_URI}}
 OPEN = {
     "ui": {"resourceUri": URI},
     "com.google.antigravity/ui": {
@@ -54,6 +56,18 @@ def create_server(store=None):
     @mcp.resource(URI, name="Codex Monitor", mime_type=MIME, meta={"ui": {"prefersBorder": False}})
     def monitor_html() -> str:
         return Path(os.getenv("CODEX_MONITOR_HTML") or ROOT / "ui/app.html").read_text(encoding="utf-8")
+
+    @mcp.resource(
+        INLINE_URI,
+        name="Codex Monitor Inline Approval",
+        mime_type=MIME,
+        meta={"ui": {"prefersBorder": False}},
+    )
+    def inline_html() -> str:
+        html = Path(os.getenv("CODEX_MONITOR_HTML") or ROOT / "ui/app.html").read_text(encoding="utf-8")
+        if "<html" in html and "data-boot-surface=" not in html:
+            return html.replace("<html", '<html data-boot-surface="inline"', 1)
+        return html
 
     @mcp.tool(meta=OPEN, title="Open Codex Monitor")
     def open_codex_monitor(
@@ -116,7 +130,7 @@ def create_server(store=None):
         )
         ident = rec["dispatch_id"]
         session_key = store.index()["aliases"][ident]
-        waiter_path = ROOT / "bin/wait_dispatch.py"
+        waiter_cmd = shlex.quote(str(ROOT / "bin/wait_dispatch.py"))
         return result(
             dict(
                 dispatch_id=ident,
@@ -129,7 +143,7 @@ def create_server(store=None):
             f"Proposal {ident} is pending_approval and rendered as an inline approval card in chat. "
             "End this turn immediately without extra trailing tool calls so the inline card stays expanded "
             "and visible to the user. Once the user approves (or if you need background watching from global/WeChat), "
-            f"run `python3 {waiter_path} {ident}` as a background task.",
+            f"run `python3 {waiter_cmd} {ident}` as a background task.",
         )
 
     @mcp.tool(title="Get Codex Dispatch Result")

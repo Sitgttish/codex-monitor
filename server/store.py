@@ -421,6 +421,8 @@ class Store:
                 continue
             if r.get("status") in ("pending_approval", "rejected"):
                 continue
+            if r.get("resume_session_id"):
+                continue
             if r.get("thread_id") != thread_id:
                 continue
             raw_dir = r.get("work_dir")
@@ -719,6 +721,8 @@ class Store:
         else:
             final_reply = parsed["last_message"] or ""
             final_trunc = bool(parsed.get("last_message_truncated"))
+        raw_lines = rec.get("prompt_line_count")
+        safe_lines = raw_lines if type(raw_lines) is int and raw_lines >= 0 else len(prompt.splitlines())
         row.update(
             thread_id=parsed["thread_id"] or rec.get("thread_id"),
             project_name=Path(rec.get("work_dir") or "").name or rec.get("work_dir") or "Gemini",
@@ -727,7 +731,7 @@ class Store:
             output_file=str(out) if out else None,
             final_reply=final_reply,
             final_reply_truncated=final_trunc,
-            prompt_line_count=rec.get("prompt_line_count", len(prompt.splitlines())),
+            prompt_line_count=safe_lines,
             updated_at=max(rec.get("updated_at") or rec["created_at"], updated),
         )
         if row.get("started_at") and row.get("finished_at"):
@@ -1043,7 +1047,10 @@ class Store:
                 view["prompt_file"] = r["prompt_file"]
             base = wire_size(view) + 160
             if base > budget:
-                view["final_reply"] = clip(view["final_reply"], 512)
+                clipped_reply = clip(view["final_reply"], 512)
+                if clipped_reply != view["final_reply"]:
+                    view["final_reply_truncated"] = True
+                view["final_reply"] = clipped_reply
                 if r["status"] != "pending_approval":
                     view["prompt"] = clip(view["prompt"], 512)
                     if r["source"] == "bridge_interactive" and r["prompt"] != view["prompt"]:

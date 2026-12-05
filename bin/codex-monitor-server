@@ -14,7 +14,7 @@ for candidate in \
   "/usr/local/bin/python3" \
   "$(command -v python3 2>/dev/null || true)"; do
   if [[ -n "$candidate" && -x "$candidate" ]]; then
-    if "$candidate" -c "import sys, mcp; assert sys.version_info >= (3, 10)" >/dev/null 2>&1; then
+    if "$candidate" -c "import inspect, sys; assert sys.version_info >= (3, 10); from mcp.server.fastmcp import FastMCP; assert 'meta' in inspect.signature(FastMCP.resource).parameters and 'meta' in inspect.signature(FastMCP.tool).parameters" >/dev/null 2>&1; then
       PYTHON_BIN="$candidate"
       break
     fi
@@ -22,7 +22,7 @@ for candidate in \
 done
 
 if [[ -z "$PYTHON_BIN" ]]; then
-  echo "Error: Python 3.10+ with the 'mcp' package was not found. Please run '${PLUGIN_ROOT}/setup.sh' to initialize .venv." >&2
+  echo "Error: Python 3.10+ with 'mcp>=1.26.0' was not found. Please run '${PLUGIN_ROOT}/setup.sh' to initialize .venv." >&2
   exit 1
 fi
 

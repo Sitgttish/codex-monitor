@@ -7,6 +7,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from contextlib import ExitStack
@@ -15,6 +16,14 @@ from pathlib import Path
 
 from .events import THREAD, parse_events
 from .store import atomic_write, iso, validate_options
+
+GATE_EXEC_CODE = (
+    "import os,sys;"
+    "fd=int(sys.argv[1]);"
+    "tok=os.read(fd,1);"
+    "os.close(fd);"
+    "sys.exit(1) if tok!=b'G' else os.execv(sys.argv[2],sys.argv[2:])"
+)
 
 try:
     import psutil
@@ -177,10 +186,13 @@ class Runner:
             store.write_record(rec)
             proc = None
             lease = None
+            gate_w = None
             try:
                 lease = os.open(self._lease_path(dispatch_id), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
                 fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                gate_r, gate_w = os.pipe()
                 with ExitStack() as stack:
+                    stack.callback(os.close, gate_r)
 
                     def create(path):
                         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -190,16 +202,24 @@ class Runner:
                     stdin_file = stack.enter_context(os.fdopen(pfd, "rb"))
                     create(out)
                     stdout, stderr = create(events), create(err)
+                    # Gate execv on a 1-byte token written ONLY after PID & birth time
+                    # are durably persisted. If the server crashes before commit, EOF exits
+                    # the gate cleanly without ever launching Codex.
+                    gated_args = [sys.executable, "-c", GATE_EXEC_CODE, str(gate_r), *args]
                     proc = subprocess.Popen(
-                        args,
+                        gated_args,
                         cwd=cwd,
                         stdin=stdin_file,
                         stdout=stdout,
                         stderr=stderr,
+                        pass_fds=(gate_r,),
                         start_new_session=True,
                     )
                 rec.update(pid=proc.pid, pid_birth=process_birth(proc.pid))
                 store.write_record(rec)
+                os.write(gate_w, b"G")
+                os.close(gate_w)
+                gate_w = None
                 self.managed[dispatch_id] = proc
                 watcher = threading.Thread(
                     target=self._watch,
@@ -209,6 +229,11 @@ class Runner:
                 )
                 watcher.start()
             except BaseException as exc:
+                if gate_w is not None:
+                    try:
+                        os.close(gate_w)
+                    except OSError:
+                        pass
                 if lease is not None:
                     os.close(lease)
                 if proc:

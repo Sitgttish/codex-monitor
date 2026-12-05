@@ -21,6 +21,7 @@ from server.store import Store, iso, validate_options
 
 ROOT = Path(__file__).resolve().parents[1]
 URI = "ui://codex-monitor/app.html"
+INLINE_URI = "ui://codex-monitor/inline.html"
 THREAD = "01234567-1234-7123-8123-0123456789ab"
 FOREIGN = "01234567-1234-7123-8123-0123456789ac"
 WAITER = ROOT / "bin/wait_dispatch.py"
@@ -819,16 +820,24 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
                 [dict(type=t, title="Codex Monitor") for t in ("aux_pane", "global")],
             )
             prop = tools["propose_codex_dispatch"]
-            self.assertEqual(prop.meta, {"ui": {"resourceUri": URI}})
-            (resource,) = (await client.list_resources()).resources
-            self.assertEqual(str(resource.uri), URI)
+            self.assertEqual(prop.meta, {"ui": {"resourceUri": INLINE_URI}})
+            resources = {str(r.uri): r for r in (await client.list_resources()).resources}
+            self.assertEqual(set(resources), {URI, INLINE_URI})
+            resource = resources[URI]
             self.assertEqual(resource.meta, {"ui": {"prefersBorder": False}})
             self.assertEqual(resource.mimeType, "text/html;profile=mcp-app")
             (item,) = (await client.read_resource(URI)).contents
             self.assertEqual(item.mimeType, resource.mimeType)
             self.assertEqual(item.text, html.read_text())
+            (inline_item,) = (await client.read_resource(INLINE_URI)).contents
+            self.assertEqual(inline_item.mimeType, resource.mimeType)
+            self.assertIn('data-boot-surface="inline"', inline_item.text)
             html.write_text("<html>updated</html>")
             self.assertEqual((await client.read_resource(URI)).contents[0].text, html.read_text())
+            self.assertEqual(
+                (await client.read_resource(INLINE_URI)).contents[0].text,
+                '<html data-boot-surface="inline">updated</html>',
+            )
             state = await self.call(client, "open_codex_monitor")
             self.assertIsNone(state["selected_session_key"])
             self.assertEqual(state["list_state"]["projects"], [])
@@ -1119,6 +1128,18 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
             orphan_approve = await client.call_tool("app_approve_dispatch", {"dispatch_id": fake["dispatch_id"]})
             self.assertTrue(orphan_approve.isError)
             self.assertIn("could not be verified", orphan_approve.content[0].text)
+            # Legacy completed resume record with dir_b must NOT count as original provenance either.
+            with self.store.transaction():
+                rec = self.store.record(fake["dispatch_id"])
+                rec["status"] = "completed"
+                rec["thread_id"] = orphan_tid
+                self.store.write_record(rec)
+            legacy_resume = await client.call_tool(
+                "propose_codex_dispatch",
+                self.prompt | dict(work_dir=str(dir_b), resume_session_id=orphan_tid),
+            )
+            self.assertTrue(legacy_resume.isError)
+            self.assertIn("could not be verified", legacy_resume.content[0].text)
 
     async def test_waiter_runs_under_system_python_39(self):
         sys_py = Path("/usr/bin/python3")
@@ -1183,7 +1204,7 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
 
 class BundleTests(unittest.TestCase):
     def test_sdk_host_pane_and_global(self):
-        for mode in ("pane", "global", "global-thread", "inline", "inline-safety", "pane-cross-session"):
+        for mode in ("pane", "global", "global-thread", "inline", "inline-safety", "pane-cross-session", "pane-unbound"):
             with self.subTest(mode=mode):
                 proc = subprocess.run(
                     ["node", str(ROOT / "tests/ui_host.mjs"), mode],
