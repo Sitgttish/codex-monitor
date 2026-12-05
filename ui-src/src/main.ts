@@ -1,7 +1,15 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
 import { MonitorView } from './render';
-import type { FingerprintState, MonitorListState, Preferences, QuotaSnapshot, SessionDetail } from './types';
+import type {
+  FingerprintState,
+  MonitorListState,
+  NoticeBanner,
+  Preferences,
+  QuotaSnapshot,
+  SessionDetail,
+  SurfaceMode,
+} from './types';
 
 const app = new App({ name: 'Codex Monitor', version: '1.0.0' }, {});
 const systemTheme = matchMedia('(prefers-color-scheme: dark)');
@@ -21,6 +29,15 @@ let ready = false;
 let revision = 0;
 let busy = 0;
 let queue: Promise<void> = Promise.resolve();
+let isInlineApproval = false;
+let inlineDispatchId: string | null = null;
+
+function syncSurface() {
+  const canNotify = Boolean(app.getHostCapabilities()?.message);
+  const surface: SurfaceMode = isInlineApproval ? 'inline' : canNotify ? 'pane' : 'global';
+  document.documentElement.dataset.surface = surface;
+  view.setSurfaceInfo({ surface, canNotifyConversation: canNotify, inlineDispatchId });
+}
 
 // Serialize dispatch updates and polling. Quota calibration runs independently.
 function run(action: () => Promise<void>): Promise<void> {
@@ -168,12 +185,15 @@ async function refreshAfterAction() {
   }
 }
 
-async function message(text: string) {
+async function message(text: string, fallback?: NoticeBanner) {
   try {
     const res = await app.sendMessage({ role: 'user', content: [{ type: 'text', text }] });
     if (res.isError) throw new Error();
+    return true;
   } catch {
-    view.showToast('操作已保存，未能通知 Gemini，请回到对话查看。');
+    view.showToast('操作已保存，未能通知 Gemini，请回到对话查看。', 4200);
+    if (fallback) view.setNoticeBanner(fallback);
+    return false;
   }
 }
 
@@ -196,19 +216,49 @@ const view = new MonitorView(document.querySelector<HTMLElement>('#app')!, {
     await refreshAfterAction();
     const { dispatch_id, model, effort, sandbox, fast_mode } = payload;
     const fastLabel = fast_mode ? ' · Fast Mode' : '';
+    const receipt = `我已在 Codex Monitor 批准派单 ${dispatch_id}（模型 ${model} / ${effort} / ${sandbox}${fastLabel}），Codex 已开始后台执行。如尚未启动后台 waiter，请运行 wait_dispatch.py 等待完成并核验后用大白话汇总结果。`;
     if (app.getHostCapabilities()?.message) {
       view.showToast('已批准，Codex 正在启动...');
-      await message(`我已在 Codex Monitor 批准派单 ${dispatch_id}（模型 ${model} / ${effort} / ${sandbox}${fastLabel}），Codex 已开始后台执行。请运行 waiter 等待完成并核验后用大白话汇总结果。`);
+      await message(receipt, {
+        dispatchId: dispatch_id,
+        tone: 'warn',
+        title: '已批准并启动 Codex，但自动通知对话未送达',
+        detail: 'Codex 已在后台执行。你可以点击右侧按钮复制回执发回对话，或等待后台监听自动汇总。',
+        copyText: receipt,
+      });
     } else {
-      view.showToast('已批准并启动 Codex（当前为全局视图，完成后可回到对话让 Gemini 汇总）');
+      view.showToast('已批准并启动 Codex（当前为全局视图，完成后可回到对话让 Gemini 汇总）', 4800);
+      view.setNoticeBanner({
+        dispatchId: dispatch_id,
+        tone: 'success',
+        title: '已批准并在后台启动 Codex（全局视图）',
+        detail: '全局视图不绑定具体对话，无法直接发消息。若原对话已挂后台自动监听，跑完后会自动唤醒汇总；若为旧对话，可点右侧一键复制回执发回原对话。',
+        copyText: receipt,
+      });
     }
   }),
   onReject: payload => run(async () => {
     await call('app_reject_dispatch', { ...payload });
     await refreshAfterAction();
-    view.showToast('已拒绝派单');
+    const rejectReceipt = `我已在 Codex Monitor 拒绝派单 ${payload.dispatch_id}。${payload.reason ? '原因：' + payload.reason : ''}`;
     if (app.getHostCapabilities()?.message) {
-      await message(`我已在 Codex Monitor 拒绝派单 ${payload.dispatch_id}。${payload.reason ? '原因：' + payload.reason : ''}`);
+      view.showToast('已拒绝派单');
+      await message(rejectReceipt, {
+        dispatchId: payload.dispatch_id,
+        tone: 'warn',
+        title: '已拒绝此派单，但自动通知对话未送达',
+        detail: '未向 Codex 发送请求。可点击右侧复制回执告知 Gemini。',
+        copyText: rejectReceipt,
+      });
+    } else {
+      view.showToast('已拒绝派单', 4200);
+      view.setNoticeBanner({
+        dispatchId: payload.dispatch_id,
+        tone: 'neutral',
+        title: '已拒绝此派单（全局视图）',
+        detail: '未向 Codex 发送请求。若原对话已挂后台监听，1 秒内会自动唤醒；若为旧对话，可点右侧复制回执告知 Gemini。',
+        copyText: rejectReceipt,
+      });
     }
   }),
   onCancel: id => run(async () => {
@@ -270,7 +320,14 @@ let launchFocus = false;
 app.ontoolinput = ({ arguments: args }) => {
   const id = typeof args?.dispatch_id === 'string' ? args.dispatch_id : null;
   const thread = typeof args?.thread_id === 'string' ? args.thread_id : null;
+  const looksInlineProposal = typeof args?.prompt === 'string' && typeof args?.work_dir === 'string';
   inputTarget = { dispatch: id, thread };
+  if (looksInlineProposal) {
+    isInlineApproval = true;
+    inlineDispatchId = id;
+    syncSurface();
+    view.setViewMode('detail');
+  }
   if (id || thread) {
     launchFocus = true;
     target(thread, id);
@@ -290,12 +347,22 @@ app.ontoolresult = res => {
   }
   const data = res.structuredContent;
   if (!data) return;
-  const id = typeof data.selected_dispatch_id === 'string' ? data.selected_dispatch_id : input?.dispatch ?? null;
+  const inline = data.surface === 'inline_approval'
+    || (typeof data.dispatch_id === 'string' && !data.list_state);
+  const id = typeof data.selected_dispatch_id === 'string' ? data.selected_dispatch_id
+    : typeof data.dispatch_id === 'string' ? data.dispatch_id
+    : input?.dispatch ?? null;
   const thread = typeof data.selected_thread_id === 'string' ? data.selected_thread_id : input?.thread ?? null;
-  const focus = !!(id || thread);
+  const sessionKey = typeof data.selected_session_key === 'string' ? data.selected_session_key
+    : typeof data.session_key === 'string' ? data.session_key
+    : thread;
+  isInlineApproval = inline;
+  inlineDispatchId = inline ? id : null;
+  syncSurface();
+  const focus = !!(id || thread || inline);
   launchFocus = focus;
   if (focus) view.setViewMode('detail');
-  target(typeof data.selected_session_key === 'string' ? data.selected_session_key : thread, id);
+  target(sessionKey, id);
   launchState = data.list_state as MonitorListState | undefined;
   if (ready) {
     const supplied = launchState;
@@ -321,7 +388,8 @@ app.onteardown = async () => {
 };
 await run(async () => {
   await app.connect();
-  view.setViewMode(launchFocus || app.getHostCapabilities()?.message ? 'detail' : 'overview');
+  syncSurface();
+  view.setViewMode(isInlineApproval || launchFocus || app.getHostCapabilities()?.message ? 'detail' : 'overview');
   applyTheme();
   try { prefs = await call<Preferences>('app_get_preferences'); }
   catch { view.showToast('未能读取偏好设置，已使用默认值'); }

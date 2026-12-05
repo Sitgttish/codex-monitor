@@ -6,8 +6,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 console.debug = () => {};
 const pane = process.argv[2] === 'pane';
+const inline = process.argv[2] === 'inline';
 const threadLaunch = process.argv[2] === 'global-thread';
-const globalOverview = !pane && !threadLaunch;
+const globalOverview = !pane && !inline && !threadLaunch;
+const hasMessage = pane || inline;
 const elements = new Map();
 const log = [];
 let focused = '';
@@ -64,9 +66,12 @@ const round = { dispatch_id: 'approved-id', round_number: 1, status: 'pending_ap
   objective: 'Check the report', human_summary:'Show what changed in the report', source_conversation:'Report review',
   prompt_line_count: 1, model: 'gpt-test', effort: 'high', sandbox: 'read-only', work_dir: '/workspace',
   context_files: [], steps: [], command_count: 0, web_search_count: 0, file_change_count: 0, final_reply: '' };
+const olderRound = { ...round, dispatch_id: 'older-id', round_number: 1, status: 'completed',
+  objective: 'Earlier completed round', final_reply: 'done earlier' };
 const thread = '01234567-1234-7123-8123-0123456789ab';
 const detail = { session_key: 'session/approved-id', thread_id: thread, project_name: 'Report project', work_dir: '/workspace',
-  model: 'gpt-test', sandbox: 'read-only', title: round.objective, status: 'pending_approval', effort: 'high', rounds: [round] };
+  model: 'gpt-test', sandbox: 'read-only', title: round.objective, status: 'pending_approval', effort: 'high',
+  rounds: inline ? [olderRound, { ...round, round_number: 2 }] : [round] };
 const summary = { ...detail, rounds: undefined, updated_at:'', has_pending_approval: true, pending_dispatch_id:round.dispatch_id,
   human_summary: round.human_summary, source_conversation: round.source_conversation, latest_activity: '等待你审批' };
 const other = { ...summary, session_key:'session/second-id', project_name:'Website project', work_dir:'/web',
@@ -102,9 +107,15 @@ function tool(name, args) {
     case 'app_refresh_quota': return quotaFailure ? {...quota, error:'offline'} : {
       ...quota, source:'live_rpc', captured_at:'2026-12-03T20:01:00Z',
     };
-    case 'app_approve_dispatch': round.status = 'running'; round.pid = 123; return {status:'running'};
-    case 'app_cancel_dispatch': round.status = 'cancelled'; return {status:'cancelled'};
-    case 'app_reject_dispatch': round.status = 'rejected'; return {status:'rejected'};
+    case 'app_approve_dispatch':
+      for (const r of detail.rounds) if (r.dispatch_id === args.dispatch_id) { r.status = 'running'; r.pid = 123; }
+      round.status = 'running'; round.pid = 123; return {status:'running'};
+    case 'app_cancel_dispatch':
+      for (const r of detail.rounds) if (r.dispatch_id === args.dispatch_id) { r.status = 'cancelled'; }
+      round.status = 'cancelled'; return {status:'cancelled'};
+    case 'app_reject_dispatch':
+      for (const r of detail.rounds) if (r.dispatch_id === args.dispatch_id) { r.status = 'rejected'; }
+      round.status = 'rejected'; return {status:'rejected'};
     default: assert.fail('Unexpected tool ' + name);
   }
 }
@@ -113,8 +124,9 @@ window.parent = { postMessage: req => {
   log.push(req);
   if (req.method === 'ui/initialize') {
     queueMicrotask(() => response(req.id, {protocolVersion:req.params.protocolVersion, hostInfo:{name:'Test host',version:'1'},
-      hostCapabilities: { serverTools:{}, openLinks:{}, ...(pane ? {message:{text:{}}} : {}) },
-      hostContext: { theme:'dark', styles:{variables:{'--color-text-primary':'#fff'}} }}));
+      hostCapabilities: { serverTools:{}, openLinks:{}, ...(hasMessage ? {message:{text:{}}} : {}) },
+      hostContext: { theme:'dark', styles:{variables:{'--color-text-primary':'#fff'}},
+        ...(inline ? {containerDimensions:{maxHeight:800}} : {}) }}));
   } else if (req.method === 'tools/call') {
     const name = req.params.name;
     const isDispatchCall = name !== 'app_refresh_quota';
@@ -122,12 +134,20 @@ window.parent = { postMessage: req => {
     if (isDispatchCall) maximum = Math.max(maximum, ++dispatchInFlight);
     if (name === 'app_get_preferences') {
       // Host result arrives before preference loading finishes.
-      const args = pane ? {dispatch_id:round.dispatch_id} : threadLaunch ? {thread_id:thread} : {};
-      notify('ui/notifications/tool-input', {arguments:args});
-      notify('ui/notifications/tool-result', {content:[], structuredContent:{
-        selected_dispatch_id:args.dispatch_id, selected_thread_id:args.thread_id,
-        selected_session_key:detail.session_key, list_state:state,
-      }});
+      if (inline) {
+        notify('ui/notifications/tool-input', {arguments:{objective:round.objective, prompt:round.prompt, work_dir:round.work_dir}});
+        notify('ui/notifications/tool-result', {content:[], structuredContent:{
+          dispatch_id:round.dispatch_id, session_key:detail.session_key, status:'pending_approval',
+          surface:'inline_approval', selected_dispatch_id:round.dispatch_id, selected_session_key:detail.session_key,
+        }});
+      } else {
+        const args = pane ? {dispatch_id:round.dispatch_id} : threadLaunch ? {thread_id:thread} : {};
+        notify('ui/notifications/tool-input', {arguments:args});
+        notify('ui/notifications/tool-result', {content:[], structuredContent:{
+          selected_dispatch_id:args.dispatch_id, selected_thread_id:args.thread_id,
+          selected_session_key:detail.session_key, list_state:state,
+        }});
+      }
     }
     setTimeout(() => {
       inFlight--;
@@ -152,11 +172,15 @@ const html = readFileSync(new URL('../ui/app.html', import.meta.url),'utf8');
 const js = html.match(/<script type="module">([\s\S]*?)<\/script>/)[1];
 await import('data:text/javascript;base64,' + Buffer.from(js).toString('base64'));
 assert.equal(document.documentElement.dataset.theme,'dark');
+assert.equal(document.documentElement.dataset.surface, inline ? 'inline' : hasMessage ? 'pane' : 'global');
 assert.equal(document.documentElement.style['--color-text-primary'],'#fff');
 const timeline = element('.cm-timeline-inner');
 const mode = name => element(`[data-view="${name}"]`).attributes.get('aria-selected');
 assert.equal(calls('app_get_quota').length, pane ? 1 : 0);
 assert.equal(mode(globalOverview ? 'overview' : 'detail'), 'true');
+if (inline) {
+  assert.doesNotMatch(timeline.innerHTML, /Earlier completed round/);
+}
 if (globalOverview) {
   assert.equal(focused, '');
   assert.equal(calls('app_get_session').length, 0);
@@ -220,17 +244,23 @@ await until(() => calls('app_list_state').length === nLists + 1);
 tick();
 await until(() => inFlight === 0 && calls('app_get_session').length === nDetails + 1);
 assert.match(timeline.innerHTML,/data-draft-field="fastMode"/);
+if (!hasMessage) assert.match(timeline.innerHTML,/全局视图模式/);
 assert.doesNotMatch(timeline.innerHTML,/cm-fast-pill/);
 timeline.listeners.get('change')({target:{dataset:{draftField:'fastMode',draftId:round.dispatch_id},value:'on'}});
 assert.match(timeline.innerHTML,/cm-fast-pill/);
 click('approve-dispatch',{dispatchId:round.dispatch_id});
-await until(() => pane ? log.some(r=>r.method==='ui/message') : element('.cm-toast').textContent?.includes('全局视图'));
+await until(() => hasMessage ? log.some(r=>r.method==='ui/message') : element('.cm-toast').textContent?.includes('全局视图'));
 assert.equal(calls('app_approve_dispatch').length, 1);
 assert.equal(calls('app_approve_dispatch').at(-1).params.arguments.fast_mode, true);
-if (pane) {
+if (hasMessage) {
   const msg = log.find(r=>r.method==='ui/message').params;
   assert.equal(msg.role,'user');
   assert.match(msg.content[0].text,/已在 Codex Monitor 批准派单 approved-id（模型 gpt-test \/ high \/ read-only · Fast Mode）/);
+} else {
+  assert.match(timeline.innerHTML, /cm-notice-banner/);
+  assert.match(timeline.innerHTML, /复制回执给 Gemini/);
+  click('dismiss-notice');
+  assert.doesNotMatch(timeline.innerHTML, /cm-notice-banner/);
 }
 click('cancel-dispatch',{dispatchId:round.dispatch_id});
 await until(() => element('.cm-toast').textContent === '已发送停止信号');
@@ -238,14 +268,21 @@ click('open-file',{filePath:'/tmp/a b#?.md'});
 await until(() => element('.cm-toast').textContent === '当前视图无法打开此文件');
 assert.deepEqual(log.find(r=>r.method==='com.google.antigravity/toggle-aux-pane').params,
   {tabType:'fileView',uri:'file:///tmp/a%20b%23%3F.md'});
+for (const r of detail.rounds) if (r.dispatch_id === round.dispatch_id) r.status = 'pending_approval';
 round.status = 'pending_approval';
-notify('ui/notifications/tool-result',{content:[],structuredContent:{selected_dispatch_id:'approved-id',list_state:state}});
+notify('ui/notifications/tool-result',{content:[],structuredContent:{
+  ...(inline ? {dispatch_id:'approved-id', session_key:detail.session_key, surface:'inline_approval'} : {list_state:state}),
+  selected_dispatch_id:'approved-id',
+}});
 await until(() => element('.cm-timeline-inner').innerHTML.includes('cm-approval-card'));
 click('toggle-reject',{dispatchId:round.dispatch_id});
 element('.cm-timeline-inner').listeners.get('input')({target:{dataset:{draftField:'rejectReason',draftId:round.dispatch_id},value:'revise'}});
 click('confirm-reject',{dispatchId:round.dispatch_id});
-await until(() => calls('app_reject_dispatch').length && (pane ? log.filter(r=>r.method==='ui/message').length===2 : element('.cm-toast').textContent==='已拒绝派单'));
+await until(() => calls('app_reject_dispatch').length && (hasMessage ? log.filter(r=>r.method==='ui/message').length===2 : element('.cm-toast').textContent==='已拒绝派单'));
 assert.equal(calls('app_reject_dispatch').at(-1).params.arguments.reason, 'revise');
-if (pane) assert.match(log.filter(r=>r.method==='ui/message').at(-1).params.content[0].text,/拒绝派单 approved-id。原因：revise/);
-else assert.equal(log.filter(r=>r.method==='ui/message').length,0);
+if (hasMessage) assert.match(log.filter(r=>r.method==='ui/message').at(-1).params.content[0].text,/拒绝派单 approved-id。原因：revise/);
+else {
+  assert.equal(log.filter(r=>r.method==='ui/message').length,0);
+  assert.match(timeline.innerHTML, /cm-notice-banner/);
+}
 assert.equal(maximum,1);

@@ -1,5 +1,7 @@
 """Read only quota metadata from rollout tails or the Codex account RPC."""
 
+from __future__ import annotations
+
 import heapq
 import json
 import math
@@ -43,7 +45,8 @@ def _slug(value):
 def _timestamp(value):
     if isinstance(value, str) and len(value) <= 40:
         try:
-            stamp = datetime.fromisoformat(value)
+            text = value[:-1] + "+00:00" if value.endswith("Z") else value
+            stamp = datetime.fromisoformat(text)
             if stamp.tzinfo is not None:
                 return stamp.timestamp()
         except (ValueError, OverflowError, OSError):

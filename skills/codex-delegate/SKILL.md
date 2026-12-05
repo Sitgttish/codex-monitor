@@ -26,21 +26,18 @@ description: >-
        - `sandbox` **默认必须为 `read-only`**；仅当用户明确要求让 Codex 直接修改代码时才选用 `workspace-write`，严禁使用 `danger-full-access`
        - `effort` 常规用 `high`，极复杂推导/审计可选 `xhigh` / `max`
        - `fast_mode` 默认 `false`；用户明确要求提速时设为 `true`（用户也可在审批卡片上直接切换）
-     - 可选：`context_summary`、`context_files`、`resume_session_id`（需追问同一 Codex 会话时传入）
-     > `propose_codex_dispatch` 只会落盘生成待审批卡片，**绝对不会**启动 Codex。
-  3. **打开审批面板**：立即调用 `open_codex_monitor(dispatch_id=...)`，在 Antigravity 右侧边栏弹出审批卡片，让用户核对内容、按需微调模型/推理强度/沙箱/Fast Mode，并点击 **「同意并派发给 Codex」** 或 **「拒绝」**。
-  4. **等待完成并拉取结果**：
-     - 当用户在 Codex Monitor 点击同意后，面板会自动向当前对话发送包含 `dispatch_id` 的通知消息。
-     - 收到批准通知后，将等待脚本作为后台任务启动（零轮询循环，等待系统通知完成）：
+     - 可选：`context_summary`、`context_files`、`resume_session_id`（需追问同一 Codex 会话且**工作目录不变**时传入；`codex exec resume` 锁定原目录沙箱，切换目录请省略 `resume_session_id` 改开新线程）
+     > `propose_codex_dispatch` 只会落盘生成待审批卡片，并在**聊天正文中直接渲染内联审批卡**，**绝对不会**启动 Codex。
+  3. **同步右侧栏（可选）并立即挂后台监听**：
+     - 可同步调用 `open_codex_monitor(dispatch_id=...)` 更新右侧完整监控台。
+     - 发起派单后**立即**把等待脚本作为后台任务启动（零轮询循环，兼容 macOS 系统自带 Python 3.9）：
        ```bash
-       if [ -x ~/.gemini/config/plugins/codex-monitor/.venv/bin/python3 ]; then
-         ~/.gemini/config/plugins/codex-monitor/.venv/bin/python3 ~/.gemini/config/plugins/codex-monitor/bin/wait_dispatch.py <dispatch_id>
-       else
-         python3 ~/.gemini/config/plugins/codex-monitor/bin/wait_dispatch.py <dispatch_id>
-       fi
+       python3 ~/.gemini/config/plugins/codex-monitor/bin/wait_dispatch.py <dispatch_id>
        ```
        （如果插件安装在当前工作区的 `.agents/plugins/codex-monitor/`，请改用对应路径。）
-     - 脚本结束后，立即调用 `get_codex_dispatch_result(dispatch_id)` 读取完整结果、Token 用量和产物路径。
+     - 无论用户是在聊天内联卡、右侧栏、还是左侧全局总览里点击 **「同意并派发给 Codex」** 或 **「拒绝」**，后台等待脚本一检测到终态就会自动唤醒当前对话；如期间又收到面板的审批通知且后台等待脚本已在运行，切勿重复启动第二个等待脚本。
+  4. **拉取并核验结果**：
+     - 等待脚本结束后，立即调用 `get_codex_dispatch_result(dispatch_id)` 读取完整结果、Token 用量和产物路径。
 
 ### 2. 一次讲透的高密度简报（保护订阅额度）
 写给 Codex 的 `prompt` 应简洁精准、一步到位，包含：

@@ -1,5 +1,7 @@
 """Approval and process lifecycle. All state transitions use the same disk lock."""
 
+from __future__ import annotations
+
 import fcntl
 import os
 import shutil
@@ -12,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .events import THREAD, parse_events
-from .store import iso, validate_options
+from .store import iso, normalize_dir, validate_options
 
 try:
     import psutil
@@ -115,10 +117,16 @@ class Runner:
             if not Path(cwd).is_absolute() or not Path(cwd).is_dir() or Path(cwd).resolve() != Path(cwd):
                 raise ValueError("Dispatch working directory is unavailable")
             resume = rec.get("resume_session_id")
-            if resume is not None and (
-                not THREAD.fullmatch(resume) or resume not in store.index()["threads"]
-            ):
-                raise ValueError("Unknown Gemini resume thread")
+            if resume is not None:
+                idx = store.index()
+                if not THREAD.fullmatch(resume) or resume not in idx["threads"]:
+                    raise ValueError("Unknown Gemini resume thread")
+                orig_dir = store.thread_work_dir(resume, idx)
+                if orig_dir and normalize_dir(orig_dir) != cwd:
+                    raise ValueError(
+                        f"Cannot resume thread {resume} in a different work_dir ({cwd}); "
+                        f"original thread work_dir is {orig_dir}. Start a new thread instead."
+                    )
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
             stem = store.log_dir / f"codex-reply-{stamp}-{dispatch_id[:12]}"
             out, events, err = (stem.with_suffix(ext) for ext in (".md", ".events.jsonl", ".stderr.log"))

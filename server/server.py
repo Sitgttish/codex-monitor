@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 URI = "ui://codex-monitor/app.html"
 MIME = "text/html;profile=mcp-app"
 APP = {"ui": {"visibility": ["app"]}}
+INLINE = {"ui": {"resourceUri": URI}}
 OPEN = {
     "ui": {"resourceUri": URI},
     "com.google.antigravity/ui": {
@@ -81,7 +82,7 @@ def create_server(store=None):
             f"Codex Monitor: {state['total_sessions']} Gemini sessions, {state['pending_count']} pending, {state['running_count']} running.",
         )
 
-    @mcp.tool(title="Propose Codex Dispatch")
+    @mcp.tool(meta=INLINE, title="Propose Codex Dispatch")
     def propose_codex_dispatch(
         objective: str,
         prompt: str,
@@ -114,10 +115,21 @@ def create_server(store=None):
             fast_mode=fast_mode,
         )
         ident = rec["dispatch_id"]
+        session_key = store.index()["aliases"][ident]
         return result(
-            dict(dispatch_id=ident, session_key=store.index()["aliases"][ident], status=rec["status"]),
-            f'Proposal {ident} is pending_approval. Call open_codex_monitor(dispatch_id="{ident}") '
-            "to show the approval card in the right pane, then wait for the user to approve.",
+            dict(
+                dispatch_id=ident,
+                session_key=session_key,
+                status=rec["status"],
+                surface="inline_approval",
+                selected_dispatch_id=ident,
+                selected_session_key=session_key,
+            ),
+            f'Proposal {ident} is pending_approval and rendered as an inline approval card in chat. '
+            f'You may also call open_codex_monitor(dispatch_id="{ident}") to sync the right pane, '
+            f'and immediately launch `python3 ~/.gemini/config/plugins/codex-monitor/bin/wait_dispatch.py {ident}` '
+            "as a background task (WaitMsBeforeAsync: 500) so this conversation is automatically notified "
+            "whether the user approves/rejects inline, in the side/global pane, or via WeChat.",
         )
 
     @mcp.tool(title="Get Codex Dispatch Result")

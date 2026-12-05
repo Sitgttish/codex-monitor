@@ -12,6 +12,22 @@ export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
 
 export type ViewMode = 'overview' | 'detail';
 
+export type SurfaceMode = 'pane' | 'global' | 'inline';
+
+export interface SurfaceInfo {
+  surface: SurfaceMode;
+  canNotifyConversation: boolean;
+  inlineDispatchId?: string | null;
+}
+
+export interface NoticeBanner {
+  dispatchId: string;
+  tone: 'success' | 'neutral' | 'warn';
+  title: string;
+  detail: string;
+  copyText?: string;
+}
+
 export interface QuotaWindow {
   label: string;
   window_minutes: number;

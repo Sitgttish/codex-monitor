@@ -337,8 +337,6 @@ class HistoricalTests(unittest.TestCase):
                         usage = row.get("usage")
             if usage:
                 expected[path.name] = counts, usage
-        if not expected:
-            self.skipTest("No completed Gemini bridge history found")
         opened = set()
 
         def audit(path):
@@ -755,6 +753,8 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
                 op.meta["com.google.antigravity/ui"]["entrypoints"],
                 [dict(type=t, title="Codex Monitor") for t in ("aux_pane", "global")],
             )
+            prop = tools["propose_codex_dispatch"]
+            self.assertEqual(prop.meta, {"ui": {"resourceUri": URI}})
             (resource,) = (await client.list_resources()).resources
             self.assertEqual(str(resource.uri), URI)
             self.assertEqual(resource.meta, {"ui": {"prefersBorder": False}})
@@ -777,6 +777,9 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
                 "human_summary": "Check that the sample works",
                 "source_conversation": "Fixture checks",
             })
+            self.assertEqual(proposal["surface"], "inline_approval")
+            self.assertEqual(proposal["selected_dispatch_id"], proposal["dispatch_id"])
+            self.assertEqual(proposal["selected_session_key"], proposal["session_key"])
             opened = await self.call(client, "open_codex_monitor", {"dispatch_id": proposal["dispatch_id"]})
             pending, = opened["list_state"]["pending_dispatches"]
             self.assertEqual(pending["human_summary"], "Check that the sample works")
@@ -987,10 +990,106 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
             result = await self.call(replacement, "get_codex_dispatch_result", args)
             self.assertEqual(result["final_reply"], "verified mock reply")
 
+    async def test_cross_directory_resume_is_rejected(self):
+        dir_a = (self.base / "project-a").resolve()
+        dir_b = (self.base / "project-b").resolve()
+        dir_a.mkdir()
+        dir_b.mkdir()
+        async with self.connect() as client:
+            first = await self.call(
+                client,
+                "propose_codex_dispatch",
+                self.prompt | dict(work_dir=str(dir_a)),
+            )
+            await self.call(client, "app_approve_dispatch", {"dispatch_id": first["dispatch_id"]})
+            (dir_a / "release").touch()
+            code, done = await self.waiter(first["dispatch_id"])
+            self.assertEqual((code, done["status"], done["thread_id"]), (0, "completed", THREAD))
+            # Cross-directory resume must be rejected at propose time.
+            bad = await client.call_tool(
+                "propose_codex_dispatch",
+                self.prompt | dict(work_dir=str(dir_b), resume_session_id=THREAD, sandbox="workspace-write"),
+            )
+            self.assertTrue(bad.isError)
+            err_text = bad.content[0].text
+            self.assertIn(str(dir_a), err_text)
+            self.assertIn("start a new thread", err_text)
+            # Same-directory resume succeeds.
+            ok = await self.call(
+                client,
+                "propose_codex_dispatch",
+                self.prompt | dict(work_dir=str(dir_a), resume_session_id=THREAD),
+            )
+            self.assertEqual(ok["status"], "pending_approval")
+            # Defense in depth: tampered pending record with mismatched work_dir is also blocked on approve.
+            with self.store.transaction():
+                rec = self.store.record(ok["dispatch_id"])
+                rec["work_dir"] = str(dir_b)
+                self.store.write_record(rec)
+            blocked = await client.call_tool("app_approve_dispatch", {"dispatch_id": ok["dispatch_id"]})
+            self.assertTrue(blocked.isError)
+            self.assertIn(str(dir_a), blocked.content[0].text)
+
+    async def test_waiter_runs_under_system_python_39(self):
+        sys_py = Path("/usr/bin/python3")
+        if not sys_py.is_file():
+            self.skipTest("/usr/bin/python3 unavailable")
+        # Verify Python 3.9 compatibility of ISO Z parsing and wait_dispatch.py execution.
+        check = await asyncio.create_subprocess_exec(
+            str(sys_py),
+            "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "from server import events, quota, runner, store; "
+            "assert store.seconds('2026-12-05T12:00:00Z') > 0; "
+            "assert quota._timestamp('2026-12-05T12:00:00Z') > 0",
+            str(ROOT),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, err = await asyncio.wait_for(check.communicate(), 5)
+        self.assertEqual(check.returncode, 0, err.decode("utf-8", "replace"))
+
+        async with self.connect() as client:
+            proposal = await self.call(client, "propose_codex_dispatch", self.prompt)
+            ident = proposal["dispatch_id"]
+            proc = await asyncio.create_subprocess_exec(
+                str(sys_py),
+                str(WAITER),
+                ident,
+                "--timeout",
+                "0",
+                "--poll",
+                ".02",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=os.environ | self.env,
+            )
+            out, err = await asyncio.wait_for(proc.communicate(), 5)
+            self.assertEqual(err, b"")
+            self.assertEqual(proc.returncode, 124)
+            self.assertEqual(json.loads(out)["status"], "pending_approval")
+            await self.call(client, "app_reject_dispatch", {"dispatch_id": ident, "reason": "ok"})
+            proc2 = await asyncio.create_subprocess_exec(
+                str(sys_py),
+                str(WAITER),
+                ident,
+                "--timeout",
+                "3",
+                "--poll",
+                ".02",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=os.environ | self.env,
+            )
+            out2, err2 = await asyncio.wait_for(proc2.communicate(), 5)
+            self.assertEqual(err2, b"")
+            self.assertEqual(proc2.returncode, 0)
+            self.assertEqual(json.loads(out2)["status"], "rejected")
+
 
 class BundleTests(unittest.TestCase):
     def test_sdk_host_pane_and_global(self):
-        for mode in ("pane", "global", "global-thread"):
+        for mode in ("pane", "global", "global-thread", "inline"):
             with self.subTest(mode=mode):
                 proc = subprocess.run(
                     ["node", str(ROOT / "tests/ui_host.mjs"), mode],

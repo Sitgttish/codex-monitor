@@ -1,5 +1,7 @@
 """File-backed index of Gemini dispatches. Reading the index never creates files."""
 
+from __future__ import annotations
+
 import fcntl
 import hashlib
 import json
@@ -46,9 +48,20 @@ def iso(timestamp=None):
 
 def seconds(stamp):
     try:
+        if isinstance(stamp, str) and stamp.endswith("Z"):
+            stamp = stamp[:-1] + "+00:00"
         return datetime.fromisoformat(stamp).timestamp()
     except (ValueError, TypeError, OverflowError):
         return 0
+
+
+def normalize_dir(value):
+    if not value or not isinstance(value, str):
+        return ""
+    try:
+        return str(Path(value).expanduser().resolve())
+    except OSError:
+        return str(Path(value).expanduser())
 
 
 def validate_options(model, effort, sandbox, fast_mode=False):
@@ -390,6 +403,20 @@ class Store:
         record["updated_at"] = iso()
         atomic_write(self.record_path(record["dispatch_id"]), json.dumps(record, ensure_ascii=False))
 
+    def thread_work_dir(self, thread_id, idx=None):
+        idx = idx if idx is not None else self.index()
+        key = idx["aliases"].get(thread_id)
+        if not key or key not in idx["sessions"]:
+            return None
+        summary, rounds = idx["sessions"][key]
+        for r in rounds:
+            if r.get("thread_id") == thread_id and r.get("work_dir"):
+                return r["work_dir"]
+        for r in rounds:
+            if r.get("work_dir"):
+                return r["work_dir"]
+        return summary.get("work_dir") or None
+
     def propose(
         self,
         objective,
@@ -413,8 +440,17 @@ class Store:
             raise ValueError("work_dir must be an existing directory")
         work_dir = str(Path(work_dir).expanduser().resolve())
         if resume_session_id is not None:
-            if not THREAD.fullmatch(resume_session_id) or resume_session_id not in self.index()["threads"]:
+            idx = self.index()
+            if not THREAD.fullmatch(resume_session_id) or resume_session_id not in idx["threads"]:
                 raise ValueError("Can only resume a thread observed in Gemini bridge logs")
+            orig_dir = self.thread_work_dir(resume_session_id, idx)
+            if orig_dir and normalize_dir(orig_dir) != work_dir:
+                raise ValueError(
+                    f"Cannot resume thread {resume_session_id} in a different work_dir ({work_dir}); "
+                    f"original thread work_dir is {orig_dir}. Because 'codex exec resume' keeps the "
+                    "original workspace sandbox, start a new thread (omit resume_session_id) "
+                    "or use the original work_dir."
+                )
         dispatch_id = uuid.uuid4().hex
         rec = dict(
             dispatch_id=dispatch_id,

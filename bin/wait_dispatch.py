@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Wait for one Gemini interactive dispatch, emitting exactly one JSON result."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import math

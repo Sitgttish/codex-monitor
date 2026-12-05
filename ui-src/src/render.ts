@@ -7,12 +7,15 @@ import type {
   ExecutionStep,
   ModelOption,
   MonitorListState,
+  NoticeBanner,
   PendingDispatchCard,
   QuotaSnapshot,
   QuotaWindow,
   SandboxMode,
   SessionDetail,
   SessionSummary,
+  SurfaceInfo,
+  SurfaceMode,
   UiCallbacks,
   ViewMode,
 } from './types';
@@ -214,6 +217,10 @@ export class MonitorView {
   private autoFollow = true;
   private effectiveTheme: 'light' | 'dark' = 'light';
   private railCollapsed = false;
+  private surface: SurfaceMode = 'pane';
+  private canNotifyConversation = true;
+  private inlineDispatchId: string | null = null;
+  private noticeBanner: NoticeBanner | null = null;
 
   private collapsedProjects = new Set<string>();
   private expandedPrompts = new Set<string>();
@@ -493,6 +500,10 @@ export class MonitorView {
           if (id) void this.handleCancelClick(id);
           break;
         }
+        case 'dismiss-notice': {
+          this.setNoticeBanner(null);
+          break;
+        }
       }
     });
 
@@ -624,13 +635,33 @@ export class MonitorView {
       text ?? (state === 'offline' ? '同步重试中' : state === 'syncing' ? '同步中...' : '实时同步');
   }
 
-  public showToast(message: string): void {
+  public setSurfaceInfo(info: SurfaceInfo): void {
+    this.surface = info.surface;
+    this.canNotifyConversation = info.canNotifyConversation;
+    if (info.inlineDispatchId !== undefined) {
+      this.inlineDispatchId = info.inlineDispatchId;
+    }
+    this.shellEl.classList.toggle('cm-inline-surface', info.surface === 'inline');
+    if (info.surface === 'inline') {
+      this.railCollapsed = true;
+      this.shellEl.classList.add('rail-collapsed');
+    }
+    this.renderHeader();
+    if (this.viewMode === 'detail') this.renderMain(false);
+  }
+
+  public setNoticeBanner(notice: NoticeBanner | null): void {
+    this.noticeBanner = notice;
+    if (this.viewMode === 'detail') this.renderMain(false);
+  }
+
+  public showToast(message: string, durationMs = 2600): void {
     this.toastEl.textContent = message;
     this.toastEl.classList.add('visible');
     if (this.toastTimer) window.clearTimeout(this.toastTimer);
     this.toastTimer = window.setTimeout(() => {
       this.toastEl.classList.remove('visible');
-    }, 2600);
+    }, durationMs);
   }
 
   public setListState(state: MonitorListState, selectedSessionKey: string | null): void {
@@ -1171,13 +1202,28 @@ export class MonitorView {
     const isNearBottom =
       this.timelineEl.scrollHeight - this.timelineEl.scrollTop - this.timelineEl.clientHeight < 90;
 
-    const html = session.rounds
-      .map((round) =>
-        round.status === 'pending_approval'
-          ? this.renderPendingApprovalRound(round)
-          : this.renderDispatchedRound(round),
-      )
-      .join('');
+    let visibleRounds = session.rounds;
+    if (this.surface === 'inline') {
+      const matched = this.inlineDispatchId
+        ? session.rounds.filter((r) => r.dispatch_id === this.inlineDispatchId)
+        : [];
+      visibleRounds = matched.length > 0 ? matched : session.rounds.slice(-1);
+    }
+
+    const bannerHtml =
+      this.noticeBanner && visibleRounds.some((r) => r.dispatch_id === this.noticeBanner!.dispatchId)
+        ? this.renderNoticeBanner(this.noticeBanner)
+        : '';
+
+    const html =
+      bannerHtml +
+      visibleRounds
+        .map((round) =>
+          round.status === 'pending_approval'
+            ? this.renderPendingApprovalRound(round)
+            : this.renderDispatchedRound(round),
+        )
+        .join('');
 
     this.timelineInnerEl.innerHTML = html;
 
@@ -1186,6 +1232,30 @@ export class MonitorView {
     } else {
       this.timelineEl.scrollTop = prevScrollTop;
     }
+  }
+
+  private renderNoticeBanner(notice: NoticeBanner): string {
+    return `
+      <div class="cm-notice-banner tone-${escapeHtml(notice.tone)}" role="status">
+        <div class="cm-notice-banner-main">
+          <div class="cm-notice-banner-title">${escapeHtml(notice.title)}</div>
+          <div class="cm-notice-banner-detail">${escapeHtml(notice.detail)}</div>
+        </div>
+        <div class="cm-notice-banner-actions">
+          ${
+            notice.copyText
+              ? `<button type="button" class="cm-btn cm-btn-ghost" data-action="copy"
+                  data-copy-text="${escapeHtml(notice.copyText)}" data-copy-label="审批回执">
+                  ${ICONS.copy}<span>复制回执给 Gemini</span>
+                </button>`
+              : ''
+          }
+          <button type="button" class="cm-icon-btn" data-action="dismiss-notice" title="关闭提示">
+            ${ICONS.x}
+          </button>
+        </div>
+      </div>
+    `;
   }
 
   private renderHumanSummaryBlock(round: DispatchRound): string {
@@ -1388,7 +1458,11 @@ export class MonitorView {
           </div>
 
           <div class="cm-approval-actions">
-            <span class="cm-approval-hint">此审批由本地 UI 直接触发，模型无法绕过</span>
+            <span class="cm-approval-hint">${
+              this.canNotifyConversation
+                ? '此审批由本地 UI 触发 · 批准后自动通知当前对话'
+                : '全局视图模式 · 批准后后台启动 Codex（原对话有后台监听会自动唤醒，否则可复制回执）'
+            }</span>
             <div class="cm-approval-btns">
               <button type="button" class="cm-btn cm-btn-reject"
                 data-action="${draft.showReject ? 'confirm-reject' : 'toggle-reject'}"

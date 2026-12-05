@@ -2581,3 +2581,113 @@ textarea {
   border-radius: 999px;
   background: linear-gradient(90deg, var(--cm-brand) 0%, var(--cm-notice-accent) 100%);
 }
+
+/* ==========================================================================
+   Persistent Receipt Banner (Global View & Notification Fallback)
+   ========================================================================== */
+.cm-notice-banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--cm-notice-border);
+  border-left: 3px solid var(--cm-notice-accent);
+  background: var(--cm-notice-bg);
+  color: var(--cm-notice-fg);
+  margin-bottom: 12px;
+  box-shadow: var(--cm-shadow-sm);
+}
+
+.cm-notice-banner.tone-success {
+  border-left-color: var(--cm-accent-emerald);
+}
+
+.cm-notice-banner.tone-warn {
+  border-left-color: var(--cm-accent-amber);
+}
+
+.cm-notice-banner-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.cm-notice-banner-title {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--cm-text-primary);
+}
+
+.cm-notice-banner-detail {
+  font-size: 11.8px;
+  line-height: 1.5;
+  color: var(--cm-text-secondary);
+}
+
+.cm-notice-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* ==========================================================================
+   Inline Approval Card Surface (Chat-Embedded Auto-Resize Mode)
+   ========================================================================== */
+html[data-surface='inline'],
+html[data-surface='inline'] body {
+  height: auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: visible;
+}
+
+html[data-surface='inline'] .cm-shell,
+.cm-shell.cm-inline-surface {
+  display: block;
+  height: auto;
+  min-height: 0;
+}
+
+html[data-surface='inline'] .cm-rail,
+html[data-surface='inline'] .cm-rail-backdrop,
+html[data-surface='inline'] [data-action='toggle-rail'],
+html[data-surface='inline'] .cm-view-switch,
+html[data-surface='inline'] .cm-toggle-label,
+.cm-shell.cm-inline-surface .cm-rail,
+.cm-shell.cm-inline-surface .cm-rail-backdrop,
+.cm-shell.cm-inline-surface [data-action='toggle-rail'],
+.cm-shell.cm-inline-surface .cm-view-switch,
+.cm-shell.cm-inline-surface .cm-toggle-label {
+  display: none !important;
+}
+
+html[data-surface='inline'] .cm-main,
+.cm-shell.cm-inline-surface .cm-main {
+  height: auto;
+  min-height: 0;
+  overflow: visible;
+}
+
+html[data-surface='inline'] .cm-topbar,
+.cm-shell.cm-inline-surface .cm-topbar {
+  padding: 8px 12px;
+  min-height: 44px;
+}
+
+html[data-surface='inline'] .cm-timeline,
+.cm-shell.cm-inline-surface .cm-timeline {
+  height: auto;
+  overflow: visible;
+  padding: 10px 12px 12px;
+}
+
+html[data-surface='inline'] .cm-timeline-inner,
+.cm-shell.cm-inline-surface .cm-timeline-inner {
+  max-width: none;
+  gap: 10px;
+}
