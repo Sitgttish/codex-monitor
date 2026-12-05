@@ -1389,6 +1389,183 @@ class ReauditGuardTests(unittest.TestCase):
             {},
         )
 
+    def test_tier2_first_pass_audit_thresholds_and_brakes(self):
+        big_module = "\n".join(f"line_{i} = {i}" for i in range(65))
+        small_module = "\n".join(f"line_{i} = {i}" for i in range(15))
+        ctx_lines = "\n".join(f"unchanged_{i} = {i}" for i in range(30))
+
+        # 1. Single big file (>= 60 lines) with truncated compact transcript + full transcript fallback -> triggers Tier 2.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        compact_path = Path(tmp.name) / "transcript.jsonl"
+        full_path = Path(tmp.name) / "transcript_full.jsonl"
+        compact_rows = [
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "帮我加一个导出器模块"},
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "truncated_fields": ["tool_calls"],
+                "tool_calls": [
+                    {"name": "write_file", "args": {"Path": '"/repo/server/exporter.py"', "Content": '"line_0 = 0\\nline_1 = 1...'}}
+                ],
+            },
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "已完成 exporter.py 并跑绿单测！"},
+        ]
+        full_rows = [
+            compact_rows[0],
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {"name": "write_file", "args": {"Path": "/repo/server/exporter.py", "Content": big_module}}
+                ],
+            },
+            compact_rows[2],
+        ]
+        write_lines(compact_path, compact_rows)
+        write_lines(full_path, full_rows)
+        out_big = self._run_hook(
+            {"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(compact_path)}
+        )
+        self.assertEqual(out_big.get("decision"), "continue")
+        self.assertIn("First-Pass Audit Guard", out_big.get("reason", ""))
+        self.assertIn("exporter.py", out_big.get("reason", ""))
+
+        # Verify Tier 2 under macOS system Python 3.9 as well.
+        sys_py = Path("/usr/bin/python3")
+        if sys_py.is_file():
+            out_py39 = self._run_hook(
+                {"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(compact_path)},
+                python_bin=sys_py,
+            )
+            self.assertEqual(out_py39.get("decision"), "continue")
+
+        # 2. Small single-file edit (< 60 lines) -> silent pass.
+        t_small = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "微调一下"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/app.py", "Content": small_module}}]},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "改完了。"},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_small)}),
+            {},
+        )
+
+        # 3. 3 logic files with only 2 real changed lines each (padded with 30 unchanged context lines) -> 6 lines (< 25) -> silent pass.
+        t_3_tiny = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "统一改一下字段名"},
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [
+                        {
+                            "name": "edit_file",
+                            "args": {
+                                "Path": f"/repo/mod_{idx}.py",
+                                "Target": f"{ctx_lines}\nold_a = 1\nold_b = 2",
+                                "Replacement": f"{ctx_lines}\nnew_a = 1\nnew_b = 2",
+                            },
+                        }
+                        for idx in range(3)
+                    ],
+                },
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "三处命名已同步改完。"},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_3_tiny)}),
+            {},
+        )
+
+        # 4. 3 logic files with 10 changed lines each (30 lines >= 25) -> triggers Tier 2.
+        ten_old = "\n".join(f"old_{i} = {i}" for i in range(10))
+        ten_new = "\n".join(f"new_{i} = {i + 100}" for i in range(10))
+        t_3_real = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "调整利润公式和校验"},
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [
+                        {"name": "edit_file", "args": {"Path": f"/repo/core_{idx}.py", "Target": ten_old, "Replacement": ten_new}}
+                        for idx in range(3)
+                    ],
+                },
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "核心模块全部改完，单测通过。"},
+            ]
+        )
+        out_multi = self._run_hook(
+            {"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_3_real)}
+        )
+        self.assertEqual(out_multi.get("decision"), "continue")
+        self.assertIn("3 file(s)", out_multi.get("reason", ""))
+
+        # 5. Pure CSS edits (even >= 60 lines across 4 files) -> excluded from Tier 2 -> silent pass.
+        t_css = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "美化界面配色"},
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [
+                        {"name": "write_file", "args": {"Path": f"/repo/ui/style_{idx}.css", "Content": big_module}}
+                        for idx in range(4)
+                    ],
+                },
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "样式调整完毕。"},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_css)}),
+            {},
+        )
+
+        # 6. Closing text already asked for a Codex first-pass audit -> silent pass.
+        t_asked = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "帮我写导出器"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/exporter.py", "Content": big_module}}]},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "写完并跑绿了。**要不要挂一张只读单让 Codex 做一轮首轮代码审计？**"},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_asked)}),
+            {},
+        )
+
+        # 7. Anti-nagging: earlier turn already offered first-pass audit and user moved on -> silent pass on later big turn.
+        t_no_nag = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "写第一个模块"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "写完了，要不要让 Codex 做一轮首轮审计？"},
+                {"step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "接着写第二个模块吧"},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/mod2.py", "Content": big_module}}]},
+                {"step_index": 4, "type": "PLANNER_RESPONSE", "content": "第二个模块写完了。"},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_no_nag)}),
+            {},
+        )
+
+        # 8. Earlier turn user opted out -> silent pass on later big turn.
+        t_prior_optout = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "这次先别找 Codex，直接帮我写"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "好的。"},
+                {"step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "继续把导出器补齐"},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/exporter.py", "Content": big_module}}]},
+                {"step_index": 4, "type": "PLANNER_RESPONSE", "content": "导出器补齐完成。"},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_prior_optout)}),
+            {},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
