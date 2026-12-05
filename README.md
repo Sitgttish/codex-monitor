@@ -1,6 +1,6 @@
 # Codex Monitor（Antigravity 原生插件）
 
-**Codex Monitor** 是一款面向 **Antigravity** 的原生插件（MCP App + Skill），用于在日常开发中把 **Gemini（Antigravity）** 和 **OpenAI Codex CLI** 串成一条可视化、可控额度、零越权的双模型协作流水线：
+**Codex Monitor** 是一款面向 **Antigravity** 的原生插件（MCP App + Skill + Rules + Stop Hook），用于在日常开发中把 **Gemini（Antigravity）** 和 **OpenAI Codex CLI** 串成一条可视化、可控额度、零越权的双模型协作流水线：
 
 - **Gemini 负责**：日常对话沟通、前置读代码与排障、撰写高密度英文技术派单、核验结果并用大白话汇报。
 - **Codex 负责**：高难度推理、代码审计、复杂重构与架构第二意见。
@@ -20,11 +20,19 @@
 4. **0-Token 实时额度 + Token / 缓存命中率统计**
    - 双层 0-Token 额度引擎：优先毫秒级读取本地 rollout 尾部的 `rate_limits` 元数据（绝不解码个人对话文本），并支持通过 `codex app-server` 按需实时校准。
    - 按项目展示真实 Token 消耗、Prompt 缓存命中率与本周期剩余可用量粗估，并自动对多轮 `resume` 累计用量去重。
-5. **架构级安全与隐私隔离**
+5. **5 类主动提派单节点 + 双档 Stop Hook 防遗漏守卫（先问后弹卡）**
+   - 内置常驻插件规则（`rules/AGENTS.md`）与协作 Skill（`skills/codex-delegate/SKILL.md`），即便对话中未主动提及 Codex，Antigravity 也会在 5 类关键工程节点结束时用**一句话主动询问**（经用户确认后才弹出审批卡，绝不私自扣额度）：
+     1. **审计改完后闭合复审（档位 1）**：照 Codex 意见改完代码并跑绿测试后，询问是否复用同目录 `thread_id` 做二轮只读复审；
+     2. **首轮大改动代码审计（档位 2）**：完成较大逻辑改动（累计 ≥ 60 行、≥ 3 个逻辑文件且 ≥ 25 行，或跨文件涉及安全权限/核心公式/状态机/同步逻辑）后，询问是否做首轮只读审计；
+     3. **大架构 / 高风险开工前**：新建插件/服务或调整核心架构、安全边界前，提议先做只读红队评审；
+     4. **连修 2 轮卡壳**：同一 Bug、单测失败或形式化证明连续两轮未解，提议打包现场交给 Codex 会诊；
+     5. **大块独立实现**：边界清晰、代码量大的独立模块，提议委托 Codex 实现。
+   - 配套零依赖 Stop Hook（`hooks.json` + `bin/reaudit_stop_hook.py`）对档位 1 / 档位 2 提供硬兜底防遗漏，并内置防打扰刹车（复审 0 阻塞即收官、首轮大改动每对话最多问一次、用户说跳过即停、纯问答/文档/纯 CSS 样式与机械小改不触发）。
+6. **架构级安全与隐私隔离**
    - **防模型越权**：模型仅可见 4 个只读/提单工具（`open_codex_monitor`、`propose_codex_dispatch`、`get_codex_dispatch_result`、`list_codex_dispatches`）；全部 10 个审批、取消、偏好设置工具锁死 `visibility: ["app"]`，对模型完全不可见。
    - **严格沙箱白名单**：仅允许 `read-only` 与 `workspace-write`，拒绝 `danger-full-access`。
    - **隔离个人对话**：仅索引 `~/.codex/gemini-bridge-logs/` 下的 Gemini 派单记录，不会展示你的个人 Codex 聊天记录。
-   - **零外链单文件前端**：前端已预编译为单个零外链文件 `ui/app.html`（~484 KB），使用期无需安装 Node.js。
+   - **零外链单文件前端**：前端已预编译为单个零外链文件 `ui/app.html`（~499 KB），使用期无需安装 Node.js。
 
 ---
 
@@ -95,7 +103,7 @@ cd ~/.gemini/config/plugins/codex-monitor
 
 安装完成后 **无需重启 Antigravity**，插件会自动加载生效：
 - 左侧边栏「插件 / Extensions」中会出现 **Codex Monitor**；
-- 内置的 `codex-delegate` Skill 会在下一轮对话自动生效。
+- 内置的 `codex-delegate` Skill、主动提派单规则（`rules/AGENTS.md`）与双档防遗漏守卫（`hooks.json`）会在下一轮对话自动生效。
 
 ### 方式三：先克隆到任意目录再安装
 
@@ -137,12 +145,16 @@ git pull && ./setup.sh
 codex-monitor/
 ├── plugin.json                # Antigravity 插件清单
 ├── mcp_config.json            # MCP Server 启动配置（使用 ${PLUGIN_ROOT} / ${PLUGIN_DATA}）
+├── hooks.json                 # Stop Hook 清单（双档防遗漏审计/复审守卫）
 ├── requirements.txt           # Python 依赖（mcp, psutil）
 ├── setup.sh                   # 一键安装与 .venv 初始化脚本
 ├── assets/logo.svg            # 插件矢量图标
 ├── bin/
 │   ├── codex-monitor-server   # MCP Server 启动器（优先使用插件自带 .venv）
+│   ├── reaudit_stop_hook.py   # 双档主动审计/复审 Stop Hook（纯标准库，兼容 Python 3.9+）
 │   └── wait_dispatch.py       # 后台等待脚本（审批阶段不误超时，兼容 macOS 系统 Python 3.9）
+├── rules/
+│   └── AGENTS.md              # 内置常驻协作规则（5 类主动提派单节点 + 防打扰刹车）
 ├── server/                    # FastMCP 后端（事件解析、进程管理、文件锁、0-Token 额度引擎）
 ├── ui/app.html                # 预编译好的零外链单文件前端（开箱即用）
 ├── ui-src/                    # TypeScript 前端源码（修改界面时才需要 Node.js）
