@@ -60,7 +60,26 @@
 
 ## 快速安装
 
-### 方式一：直接克隆到 Antigravity 插件目录（推荐，方便后续更新）
+### 🤖 方式一：复制一段 Prompt 让 Antigravity 一键自动安装（最推荐）
+
+直接把下面这段话原封不动粘贴到 **Antigravity** 对话框里发送即可，Agent 会自动完成拉取、建虚拟环境、装依赖、检查 Codex CLI 和验证插件：
+
+```text
+请帮我安装 Antigravity 原生插件 Codex Monitor（仓库：https://github.com/Sitgttish/codex-monitor）：
+
+1. 先检查当前系统是否为 macOS / Linux（若是原生 Windows，请直接告诉我目前需要 WSL2 并停止，不要强行安装）。
+2. 检查 ~/.gemini/config/plugins/codex-monitor：
+   - 若不存在，克隆 https://github.com/Sitgttish/codex-monitor.git 到 ~/.gemini/config/plugins/codex-monitor；
+   - 若已是该仓库，则先 git pull 更新到最新。
+3. 在 ~/.gemini/config/plugins/codex-monitor 下执行 ./setup.sh，自动创建隔离的 Python 3.10+ .venv 并安装 mcp 与 psutil（不要污染系统全局 Python；如缺少 Python 3.10+，请协助安装或提示我最简安装命令）。
+4. 重要：不要手动修改 ~/.gemini/config/config.json 或全局 mcp_config.json——Antigravity 会自动发现 ~/.gemini/config/plugins/codex-monitor/ 下的插件与内置 Skill。
+5. 检查本机是否已安装 codex CLI 以及是否存在 ~/.codex/auth.json（未安装或未登录时提示我执行 npm i -g @openai/codex 与 codex login，不要私自发起 Codex 调用）。
+6. 安装完成后验证插件已生效（如果是更新旧版，提醒我在 MCP Servers 中刷新 codex-monitor_monitor），给我一个 [Codex Monitor](customization://codex-monitor) 管理入口链接并简短汇报结果。
+```
+
+---
+
+### 方式二：终端命令行安装（手动克隆到插件目录）
 
 ```bash
 git clone https://github.com/Sitgttish/codex-monitor.git ~/.gemini/config/plugins/codex-monitor
@@ -77,7 +96,7 @@ cd ~/.gemini/config/plugins/codex-monitor
 - 左侧边栏「插件 / Extensions」中会出现 **Codex Monitor**；
 - 内置的 `codex-delegate` Skill 会在下一轮对话自动生效。
 
-### 方式二：先克隆到任意目录再安装
+### 方式三：先克隆到任意目录再安装
 
 ```bash
 git clone https://github.com/Sitgttish/codex-monitor.git
@@ -89,7 +108,7 @@ cd codex-monitor
 
 ### 如何更新到最新版本
 
-如果使用方式一安装，后续更新只需两步：
+如果使用方式一或方式二安装，后续更新只需两步（或直接把上面的 Prompt 再发给 Antigravity 一次）：
 
 ```bash
 cd ~/.gemini/config/plugins/codex-monitor
