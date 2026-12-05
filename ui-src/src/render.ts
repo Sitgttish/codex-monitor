@@ -232,6 +232,7 @@ export class MonitorView {
   private expandedTechPrompts = new Set<string>();
   private expandedCommands = new Set<string>();
   private expandedExecs = new Set<string>();
+  private expandedReplies = new Set<string>();
   private drafts = new Map<string, PendingDraft>();
   private busyDispatches = new Set<string>();
   private toastTimer: number | null = null;
@@ -464,6 +465,13 @@ export class MonitorView {
           const id = target.dataset.dispatchId ?? '';
           if (this.expandedExecs.has(id)) this.expandedExecs.delete(id);
           else this.expandedExecs.add(id);
+          this.renderMain(false);
+          break;
+        }
+        case 'toggle-reply': {
+          const id = target.dataset.dispatchId ?? '';
+          if (this.expandedReplies.has(id)) this.expandedReplies.delete(id);
+          else this.expandedReplies.add(id);
           this.renderMain(false);
           break;
         }
@@ -1669,36 +1677,52 @@ export class MonitorView {
 
           ${
             round.final_reply
-              ? `<div class="cm-reply-card">
-                  <div class="cm-reply-head">
-                    ${ICONS.codexMini}<span>Codex 最终回复（原文）</span>
-                  </div>
-                  <div class="cm-reply-body">${replyHtml(round.final_reply)}${
-                    round.final_reply_truncated
-                      ? `<div class="cm-step-note" style="margin-top:8px">${
+              ? (() => {
+                  const replyExpanded = this.expandedReplies.has(round.dispatch_id);
+                  const replyLines = round.final_reply.split(/\r?\n/).length;
+                  return `<div class="cm-reply-card ${replyExpanded ? 'is-expanded' : 'is-collapsed'}">
+                    <button type="button" class="cm-reply-head cm-reply-toggle" data-action="toggle-reply"
+                      data-dispatch-id="${escapeHtml(round.dispatch_id)}" aria-expanded="${replyExpanded ? 'true' : 'false'}">
+                      <span class="cm-reply-head-left">
+                        ${ICONS.codexMini}<span>Codex 最终回复（原文）</span>
+                        <span class="cm-reply-meta">${replyLines} 行${round.final_reply_truncated ? ' · 预览' : ''}</span>
+                      </span>
+                      <span class="cm-reply-head-right">
+                        <span>${replyExpanded ? '收起' : '展开原文'}</span>
+                        <span>${replyExpanded ? ICONS.chevronDown : ICONS.chevronRight}</span>
+                      </span>
+                    </button>
+                    ${
+                      replyExpanded
+                        ? `<div class="cm-reply-body">${replyHtml(round.final_reply)}${
+                            round.final_reply_truncated
+                              ? `<div class="cm-step-note" style="margin-top:8px">${
+                                  round.output_file
+                                    ? '内容超过 40 KiB 已截断，请点击下方「打开原始报告」查看完整原文。'
+                                    : '内容已截断，此处仅展示预览片段。'
+                                }</div>`
+                              : ''
+                          }</div>`
+                        : ''
+                    }
+                    <div class="cm-reply-foot">
+                      <span class="cm-reply-foot-left">${round.thread_id ? `session ${escapeHtml(round.thread_id.slice(0, 12))}...` : escapeHtml(round.dispatch_id)}</span>
+                      <div class="cm-reply-foot-actions">
+                        ${
                           round.output_file
-                            ? '内容超过 40 KiB 已截断，请点击下方「打开原始报告」查看完整原文。'
-                            : '内容已截断，此处仅展示预览片段。'
-                        }</div>`
-                      : ''
-                  }</div>
-                  <div class="cm-reply-foot">
-                    <span class="cm-reply-foot-left">${round.thread_id ? `session ${escapeHtml(round.thread_id.slice(0, 12))}...` : escapeHtml(round.dispatch_id)}</span>
-                    <div class="cm-reply-foot-actions">
-                      ${
-                        round.output_file
-                          ? `<button type="button" class="cm-btn cm-btn-ghost" data-action="open-file" data-file-path="${escapeHtml(round.output_file)}">
-                              ${ICONS.file}<span>打开原始报告</span>
-                            </button>`
-                          : ''
-                      }
-                      <button type="button" class="cm-btn cm-btn-ghost" data-action="copy"
-                        data-copy-text="${escapeHtml(round.final_reply)}" data-copy-label="${round.final_reply_truncated ? 'Codex 回复预览' : 'Codex 回复'}">
-                        ${ICONS.copy}<span>${round.final_reply_truncated ? '复制预览' : '复制回复'}</span>
-                      </button>
+                            ? `<button type="button" class="cm-btn cm-btn-ghost" data-action="open-file" data-file-path="${escapeHtml(round.output_file)}">
+                                ${ICONS.file}<span>打开原始报告</span>
+                              </button>`
+                            : ''
+                        }
+                        <button type="button" class="cm-btn cm-btn-ghost" data-action="copy"
+                          data-copy-text="${escapeHtml(round.final_reply)}" data-copy-label="${round.final_reply_truncated ? 'Codex 回复预览' : 'Codex 回复'}">
+                          ${ICONS.copy}<span>${round.final_reply_truncated ? '复制预览' : '复制回复'}</span>
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                </div>`
+                  </div>`;
+                })()
               : ''
           }
         </div>

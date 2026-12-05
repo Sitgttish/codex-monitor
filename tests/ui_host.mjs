@@ -129,8 +129,8 @@ function tool(name, args) {
       if (args.dispatch_id === round.dispatch_id) { round.status = 'running'; round.pid = 123; }
       return {status:'running'};
     case 'app_cancel_dispatch':
-      for (const r of [...detail.rounds, ...otherDetail.rounds]) if (r.dispatch_id === args.dispatch_id) { r.status = 'cancelled'; }
-      if (args.dispatch_id === round.dispatch_id) round.status = 'cancelled';
+      for (const r of [...detail.rounds, ...otherDetail.rounds]) if (r.dispatch_id === args.dispatch_id) { r.status = 'cancelled'; r.final_reply = 'detailed audit output'; }
+      if (args.dispatch_id === round.dispatch_id) { round.status = 'cancelled'; round.final_reply = 'detailed audit output'; }
       return {status:'cancelled'};
     case 'app_reject_dispatch':
       for (const r of [...detail.rounds, ...otherDetail.rounds]) if (r.dispatch_id === args.dispatch_id) { r.status = 'rejected'; }
@@ -279,7 +279,11 @@ if (globalOverview) {
   await until(() => timeline.innerHTML.includes('cm-human-summary') && focused.includes('approved-id'));
   assert.equal(mode('detail'), 'true');
 }
-assert.ok(focused.includes('approved-id'));
+if (inline) {
+  assert.equal(focused, '', 'Inline card must not steal focus or hijack outer chat scroll');
+} else {
+  assert.ok(focused.includes('approved-id'));
+}
 assert.equal(calls('app_get_session').at(-1).params.arguments.session_key,threadLaunch ? detail.session_key : round.dispatch_id);
 assert.match(timeline.innerHTML,/cm-approval-card/);
 assert.match(timeline.innerHTML,/Show what changed in the report/);
@@ -337,6 +341,14 @@ if (hasMessage) {
 }
 click('cancel-dispatch',{dispatchId:round.dispatch_id});
 await until(() => element('.cm-toast').textContent === '已发送停止信号');
+// Final reply must also be collapsed by default and expand only on explicit click.
+assert.match(timeline.innerHTML, /cm-reply-toggle/);
+assert.doesNotMatch(timeline.innerHTML, /cm-reply-body/);
+click('toggle-reply', {dispatchId: round.dispatch_id});
+assert.match(timeline.innerHTML, /cm-reply-body/);
+assert.match(timeline.innerHTML, /detailed audit output/);
+click('toggle-reply', {dispatchId: round.dispatch_id});
+assert.doesNotMatch(timeline.innerHTML, /cm-reply-body/);
 click('open-file',{filePath:'/tmp/a b#?.md'});
 await until(() => element('.cm-toast').textContent === '当前视图无法打开此文件');
 assert.deepEqual(log.find(r=>r.method==='com.google.antigravity/toggle-aux-pane').params,

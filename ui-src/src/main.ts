@@ -195,8 +195,8 @@ async function refresh(initial?: MonitorListState, focus = false) {
       stopInlinePolling();
     }
   }
-  const focusId = isInlineApproval ? inlineDispatchId : (dispatch ?? session?.rounds.at(-1)?.dispatch_id);
-  if (focus && focusId) {
+  const focusId = isInlineApproval ? null : (dispatch ?? session?.rounds.at(-1)?.dispatch_id);
+  if (!isInlineApproval && focus && focusId) {
     const card = document.querySelector<HTMLElement>(`.cm-round[data-dispatch-id="${CSS.escape(focusId)}"], .cm-approval-card[data-dispatch-id="${CSS.escape(focusId)}"]`);
     if (card) {
       card.tabIndex = -1;

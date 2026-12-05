@@ -2457,15 +2457,50 @@ textarea {
 }
 
 .cm-reply-head {
+  width: 100%;
+  border: none;
   padding: 8px 15px;
   border-bottom: 1px solid var(--cm-border);
   background: var(--cm-bg-surface-subtle);
   display: flex;
   align-items: center;
-  gap: 6px;
+  justify-content: space-between;
+  gap: 8px;
   font-size: 11.8px;
   font-weight: 650;
   color: var(--cm-text-secondary);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.cm-reply-head:hover {
+  background: var(--cm-bg-hover);
+  color: var(--cm-text-primary);
+}
+
+.cm-reply-card.is-collapsed .cm-reply-head {
+  border-bottom: none;
+}
+
+.cm-reply-head-left,
+.cm-reply-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cm-reply-meta {
+  font-weight: 500;
+  font-size: 11px;
+  color: var(--cm-text-tertiary);
+}
+
+.cm-reply-head-right {
+  font-size: 11.2px;
+  font-weight: 550;
+  color: var(--cm-text-tertiary);
+  flex-shrink: 0;
 }
 
 /* Token Estimate Strip & Per-Project Token Stats Card */
