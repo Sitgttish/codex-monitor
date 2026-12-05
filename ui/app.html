@@ -643,6 +643,13 @@ textarea {
   min-width: 0;
 }
 
+.cm-topbar-quick-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
 .cm-topbar-title {
   font-size: 14px;
   font-weight: 650;
@@ -676,6 +683,8 @@ textarea {
   font-size: 11.5px;
   font-weight: 500;
   color: var(--cm-text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .cm-sync-dot {
@@ -698,6 +707,8 @@ textarea {
   user-select: none;
   font-size: 11.5px;
   color: var(--cm-text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .cm-switch {
@@ -2352,6 +2363,36 @@ textarea {
   }
   .cm-overview-grid {
     grid-template-columns: 1fr;
+  }
+  html:not([data-surface='inline']) .cm-shell:not(.cm-inline-surface) .cm-topbar {
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    row-gap: 7px;
+    column-gap: 8px;
+  }
+  html:not([data-surface='inline']) .cm-shell:not(.cm-inline-surface) .cm-topbar-left {
+    flex: 1 1 100%;
+    width: 100%;
+    gap: 8px;
+  }
+  html:not([data-surface='inline']) .cm-shell:not(.cm-inline-surface) .cm-topbar-right {
+    flex: 1 1 100%;
+    width: 100%;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+  }
+  html:not([data-surface='inline']) .cm-shell:not(.cm-inline-surface) .cm-topbar-right .cm-quota-mini {
+    margin-right: auto;
+  }
+}
+
+@media (max-width: 440px) {
+  html:not([data-surface='inline']) .cm-shell:not(.cm-inline-surface) .cm-sync-label {
+    display: none;
+  }
+  html:not([data-surface='inline']) .cm-shell:not(.cm-inline-surface) .cm-topbar-right {
+    gap: 6px;
   }
 }
 
