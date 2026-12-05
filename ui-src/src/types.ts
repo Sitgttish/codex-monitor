@@ -303,11 +303,13 @@ export interface ApprovePayload {
   effort: EffortLevel;
   sandbox: SandboxMode;
   fast_mode: boolean;
+  session_key?: string | null;
 }
 
 export interface RejectPayload {
   dispatch_id: string;
   reason: string;
+  session_key?: string | null;
 }
 
 export interface UiCallbacks {

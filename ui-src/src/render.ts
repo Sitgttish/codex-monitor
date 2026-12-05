@@ -566,6 +566,7 @@ export class MonitorView {
     if (this.busyDispatches.has(dispatchId)) return;
     const draft = this.drafts.get(dispatchId);
     if (!draft) return;
+    const sessionKey = this.currentSession?.session_key ?? null;
     this.busyDispatches.add(dispatchId);
     this.renderMain(false);
     try {
@@ -575,6 +576,7 @@ export class MonitorView {
         effort: draft.effort,
         sandbox: draft.sandbox,
         fast_mode: draft.fast_mode,
+        session_key: sessionKey,
       });
     } finally {
       this.busyDispatches.delete(dispatchId);
@@ -586,10 +588,11 @@ export class MonitorView {
     if (this.busyDispatches.has(dispatchId)) return;
     const draft = this.drafts.get(dispatchId);
     const reason = draft?.rejectReason.trim() ?? '';
+    const sessionKey = this.currentSession?.session_key ?? null;
     this.busyDispatches.add(dispatchId);
     this.renderMain(false);
     try {
-      await this.callbacks.onReject({ dispatch_id: dispatchId, reason });
+      await this.callbacks.onReject({ dispatch_id: dispatchId, reason, session_key: sessionKey });
     } finally {
       this.busyDispatches.delete(dispatchId);
       this.renderMain(false);
@@ -1698,8 +1701,8 @@ export class MonitorView {
                             round.final_reply_truncated
                               ? `<div class="cm-step-note" style="margin-top:8px">${
                                   round.output_file
-                                    ? '内容超过 40 KiB 已截断，请点击下方「打开原始报告」查看完整原文。'
-                                    : '内容已截断，此处仅展示预览片段。'
+                                    ? '回复预览已截断，请点击下方「打开原始报告」查看完整原文。'
+                                    : '回复预览已截断，此处仅展示预览片段。'
                                 }</div>`
                               : ''
                           }</div>`

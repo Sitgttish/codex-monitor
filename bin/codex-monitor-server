@@ -14,7 +14,7 @@ for candidate in \
   "/usr/local/bin/python3" \
   "$(command -v python3 2>/dev/null || true)"; do
   if [[ -n "$candidate" && -x "$candidate" ]]; then
-    if "$candidate" -c "import inspect, sys; assert sys.version_info >= (3, 10); from mcp.server.fastmcp import FastMCP; assert 'meta' in inspect.signature(FastMCP.resource).parameters and 'meta' in inspect.signature(FastMCP.tool).parameters" >/dev/null 2>&1; then
+    if "$candidate" -c "import inspect, sys; from mcp.server.fastmcp import FastMCP; ok = sys.version_info >= (3, 10) and 'meta' in inspect.signature(FastMCP.resource).parameters and 'meta' in inspect.signature(FastMCP.tool).parameters; sys.exit(0 if ok else 1)" >/dev/null 2>&1; then
       PYTHON_BIN="$candidate"
       break
     fi

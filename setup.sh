@@ -81,13 +81,24 @@ if [[ "$OS_NAME" != "Darwin" && "$OS_NAME" != "Linux" ]]; then
 fi
 
 # 决定目标插件目录并规范化路径，防止相对路径/软链绕过检查或误伤无关目录
+RAW_TARGET=""
 if [[ "$LOCAL_ONLY" == true ]]; then
   INSTALL_DIR="$SCRIPT_DIR"
 elif [[ -n "$TARGET_DIR" ]]; then
+  RAW_TARGET="${TARGET_DIR%/}"
+  if [[ -L "$RAW_TARGET" ]]; then
+    echo "错误：拒绝写入软链接目标目录：${TARGET_DIR}" >&2
+    exit 1
+  fi
   INSTALL_DIR="$(canonical_path "$TARGET_DIR")"
 elif [[ "$SCRIPT_DIR" == "${HOME}/.gemini/config/plugins/"* ]]; then
   INSTALL_DIR="$SCRIPT_DIR"
 else
+  RAW_TARGET="${DEFAULT_TARGET%/}"
+  if [[ -L "$RAW_TARGET" ]]; then
+    echo "错误：拒绝写入软链接目标目录：${DEFAULT_TARGET}" >&2
+    exit 1
+  fi
   INSTALL_DIR="$(canonical_path "$DEFAULT_TARGET")"
 fi
 
@@ -111,20 +122,24 @@ if [[ "$INSTALL_DIR" != "$SCRIPT_DIR" ]]; then
   echo "==> 正在安装插件文件到: ${INSTALL_DIR}"
   mkdir -p "$INSTALL_DIR"
   python3 - "$SCRIPT_DIR" "$INSTALL_DIR" "${OWNED_ITEMS[@]}" <<'PYEOF'
-import os, shutil, sys
+import os, shutil, sys, tempfile
 from pathlib import Path
 
 src_root = Path(sys.argv[1]).resolve()
 dst_root = Path(sys.argv[2]).resolve()
 owned = sys.argv[3:]
+owned_roots = set(owned)
 manifest_path = dst_root / ".codex-monitor-manifest"
+
+if manifest_path.is_symlink():
+    raise SystemExit(f"错误：拒绝写入软链接清单文件：{manifest_path}")
 
 def ensure_no_symlink_components(base: Path, rel: Path):
     cur = base
     for part in rel.parts:
         cur = cur / part
         if cur.is_symlink():
-            raise SystemExit(f"错误：拒绝写入软链接路径：{cur}")
+            raise SystemExit(f"错误：拒绝操作软链接路径：{cur}")
 
 new_files = set()
 for item in owned:
@@ -155,7 +170,7 @@ for item in owned:
                 shutil.copy2(fpath, dst)
                 new_files.add(rel.as_posix())
 
-if manifest_path.is_file() and not manifest_path.is_symlink():
+if manifest_path.is_file():
     old_files = {
         line.strip()
         for line in manifest_path.read_text(encoding="utf-8").splitlines()
@@ -163,13 +178,22 @@ if manifest_path.is_file() and not manifest_path.is_symlink():
     }
     for stale in sorted(old_files - new_files, reverse=True):
         rel = Path(stale)
-        if rel.is_absolute() or ".." in rel.parts:
+        if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel.parts[0] not in owned_roots:
             continue
+        ensure_no_symlink_components(dst_root, rel)
         target = dst_root / rel
         if target.is_file() and not target.is_symlink():
             target.unlink(missing_ok=True)
 
-manifest_path.write_text("\n".join(sorted(new_files)) + "\n", encoding="utf-8")
+fd, tmp_name = tempfile.mkstemp(prefix=".tmp-manifest-", dir=dst_root)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("\n".join(sorted(new_files)) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_name, manifest_path)
+finally:
+    Path(tmp_name).unlink(missing_ok=True)
 PYEOF
 else
   echo "==> 原地初始化插件目录: ${INSTALL_DIR}"

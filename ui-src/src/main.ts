@@ -275,84 +275,90 @@ const view = new MonitorView(document.querySelector<HTMLElement>('#app')!, {
     target(key, id ?? null);
     void run(() => refresh(list, true));
   },
-  onApprove: payload => run(async () => {
-    if (isInlineApproval && payload.dispatch_id !== inlineDispatchId) {
-      throw new Error('内联卡片尚未绑定到该派单，已阻止误审批');
-    }
-    const actedSessionKey = detail?.session_key ?? selected;
+  onApprove: payload => {
+    const { session_key: clickedSessionKey, ...serverArgs } = payload;
+    const actedSessionKey = clickedSessionKey ?? detail?.session_key ?? selected;
     const shouldNotify = canAutoNotifyDispatch(payload.dispatch_id, actedSessionKey);
-    await call('app_approve_dispatch', { ...payload });
-    await refreshAfterAction();
-    const { dispatch_id, model, effort, sandbox, fast_mode } = payload;
-    const fastLabel = fast_mode ? ' · Fast Mode' : '';
-    const receipt = `我已在 Codex Monitor 批准派单 ${dispatch_id}（模型 ${model} / ${effort} / ${sandbox}${fastLabel}），Codex 已开始后台执行。如尚未启动后台 waiter，请运行 wait_dispatch.py 等待完成并核验后用大白话汇总结果。`;
-    if (shouldNotify) {
-      view.showToast('已批准，Codex 正在启动...');
-      await message(receipt, {
-        dispatchId: dispatch_id,
-        tone: 'warn',
-        title: '已批准并启动 Codex，但自动通知对话未送达',
-        detail: 'Codex 已在后台执行。你可以点击右侧按钮复制回执发回对话，或等待后台监听自动汇总。',
-        copyText: receipt,
-      });
-    } else if (app.getHostCapabilities()?.message) {
-      view.showToast('已批准并启动 Codex（未绑定目标对话，可复制回执）', 4500);
-      view.setNoticeBanner({
-        dispatchId: dispatch_id,
-        tone: 'success',
-        title: '已批准并在后台启动 Codex（未自动通知当前对话）',
-        detail: '该派单未绑定到当前对话（跨会话浏览或通用面板打开），为避免串台未自动发消息。可点右侧一键复制回执发回原对话。',
-        copyText: receipt,
-      });
-    } else {
-      view.showToast('已批准并启动 Codex（当前为全局视图，完成后可回到对话让 Gemini 汇总）', 4800);
-      view.setNoticeBanner({
-        dispatchId: dispatch_id,
-        tone: 'success',
-        title: '已批准并在后台启动 Codex（全局视图）',
-        detail: '全局视图不绑定具体对话，无法直接发消息。若原对话已挂后台自动监听，跑完后会自动唤醒汇总；若为旧对话，可点右侧一键复制回执发回原对话。',
-        copyText: receipt,
-      });
-    }
-  }),
-  onReject: payload => run(async () => {
-    if (isInlineApproval && payload.dispatch_id !== inlineDispatchId) {
-      throw new Error('内联卡片尚未绑定到该派单，已阻止误操作');
-    }
-    const actedSessionKey = detail?.session_key ?? selected;
+    return run(async () => {
+      if (isInlineApproval && payload.dispatch_id !== inlineDispatchId) {
+        throw new Error('内联卡片尚未绑定到该派单，已阻止误审批');
+      }
+      await call('app_approve_dispatch', { ...serverArgs });
+      await refreshAfterAction();
+      const { dispatch_id, model, effort, sandbox, fast_mode } = serverArgs;
+      const fastLabel = fast_mode ? ' · Fast Mode' : '';
+      const receipt = `我已在 Codex Monitor 批准派单 ${dispatch_id}（模型 ${model} / ${effort} / ${sandbox}${fastLabel}），Codex 已开始后台执行。如尚未启动后台 waiter，请运行 wait_dispatch.py 等待完成并核验后用大白话汇总结果。`;
+      if (shouldNotify) {
+        view.showToast('已批准，Codex 正在启动...');
+        await message(receipt, {
+          dispatchId: dispatch_id,
+          tone: 'warn',
+          title: '已批准并启动 Codex，但自动通知对话未送达',
+          detail: 'Codex 已在后台执行。你可以点击右侧按钮复制回执发回对话，或等待后台监听自动汇总。',
+          copyText: receipt,
+        });
+      } else if (app.getHostCapabilities()?.message) {
+        view.showToast('已批准并启动 Codex（未绑定目标对话，可复制回执）', 4500);
+        view.setNoticeBanner({
+          dispatchId: dispatch_id,
+          tone: 'success',
+          title: '已批准并在后台启动 Codex（未自动通知当前对话）',
+          detail: '该派单未绑定到当前对话（跨会话浏览或通用面板打开），为避免串台未自动发消息。可点右侧一键复制回执发回原对话。',
+          copyText: receipt,
+        });
+      } else {
+        view.showToast('已批准并启动 Codex（当前为全局视图，完成后可回到对话让 Gemini 汇总）', 4800);
+        view.setNoticeBanner({
+          dispatchId: dispatch_id,
+          tone: 'success',
+          title: '已批准并在后台启动 Codex（全局视图）',
+          detail: '全局视图不绑定具体对话，无法直接发消息。若原对话已挂后台自动监听，跑完后会自动唤醒汇总；若为旧对话，可点右侧一键复制回执发回原对话。',
+          copyText: receipt,
+        });
+      }
+    });
+  },
+  onReject: payload => {
+    const { session_key: clickedSessionKey, ...serverArgs } = payload;
+    const actedSessionKey = clickedSessionKey ?? detail?.session_key ?? selected;
     const shouldNotify = canAutoNotifyDispatch(payload.dispatch_id, actedSessionKey);
-    await call('app_reject_dispatch', { ...payload });
-    await refreshAfterAction();
-    const rejectReceipt = `我已在 Codex Monitor 拒绝派单 ${payload.dispatch_id}。${payload.reason ? '原因：' + payload.reason : ''}`;
-    if (shouldNotify) {
-      view.showToast('已拒绝派单');
-      await message(rejectReceipt, {
-        dispatchId: payload.dispatch_id,
-        tone: 'warn',
-        title: '已拒绝此派单，但自动通知对话未送达',
-        detail: '未向 Codex 发送请求。可点击右侧复制回执告知 Gemini。',
-        copyText: rejectReceipt,
-      });
-    } else if (app.getHostCapabilities()?.message) {
-      view.showToast('已拒绝派单（未绑定目标对话，可复制回执）', 4200);
-      view.setNoticeBanner({
-        dispatchId: payload.dispatch_id,
-        tone: 'neutral',
-        title: '已拒绝此派单（未自动通知当前对话）',
-        detail: '该派单未绑定到当前对话，为避免串台未自动发消息。可点右侧复制回执告知原对话。',
-        copyText: rejectReceipt,
-      });
-    } else {
-      view.showToast('已拒绝派单', 4200);
-      view.setNoticeBanner({
-        dispatchId: payload.dispatch_id,
-        tone: 'neutral',
-        title: '已拒绝此派单（全局视图）',
-        detail: '未向 Codex 发送请求。若原对话已挂后台监听，1 秒内会自动唤醒；若为旧对话，可点右侧复制回执告知 Gemini。',
-        copyText: rejectReceipt,
-      });
-    }
-  }),
+    return run(async () => {
+      if (isInlineApproval && payload.dispatch_id !== inlineDispatchId) {
+        throw new Error('内联卡片尚未绑定到该派单，已阻止误操作');
+      }
+      await call('app_reject_dispatch', { ...serverArgs });
+      await refreshAfterAction();
+      const rejectReceipt = `我已在 Codex Monitor 拒绝派单 ${serverArgs.dispatch_id}。${serverArgs.reason ? '原因：' + serverArgs.reason : ''}`;
+      if (shouldNotify) {
+        view.showToast('已拒绝派单');
+        await message(rejectReceipt, {
+          dispatchId: serverArgs.dispatch_id,
+          tone: 'warn',
+          title: '已拒绝此派单，但自动通知对话未送达',
+          detail: '未向 Codex 发送请求。可点击右侧复制回执告知 Gemini。',
+          copyText: rejectReceipt,
+        });
+      } else if (app.getHostCapabilities()?.message) {
+        view.showToast('已拒绝派单（未绑定目标对话，可复制回执）', 4200);
+        view.setNoticeBanner({
+          dispatchId: serverArgs.dispatch_id,
+          tone: 'neutral',
+          title: '已拒绝此派单（未自动通知当前对话）',
+          detail: '该派单未绑定到当前对话，为避免串台未自动发消息。可点右侧复制回执告知原对话。',
+          copyText: rejectReceipt,
+        });
+      } else {
+        view.showToast('已拒绝派单', 4200);
+        view.setNoticeBanner({
+          dispatchId: serverArgs.dispatch_id,
+          tone: 'neutral',
+          title: '已拒绝此派单（全局视图）',
+          detail: '未向 Codex 发送请求。若原对话已挂后台监听，1 秒内会自动唤醒；若为旧对话，可点右侧复制回执告知 Gemini。',
+          copyText: rejectReceipt,
+        });
+      }
+    });
+  },
   onCancel: id => run(async () => {
     if (isInlineApproval && id !== inlineDispatchId) {
       throw new Error('内联卡片只能停止当前派单');
@@ -480,6 +486,9 @@ app.ontoolresult = res => {
     if (id || thread) {
       boundDispatchId = id;
       boundSessionKey = sessionKey;
+    } else {
+      boundDispatchId = null;
+      boundSessionKey = null;
     }
   }
   syncSurface();

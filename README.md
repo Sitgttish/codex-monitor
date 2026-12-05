@@ -53,8 +53,9 @@
    codex login
    ```
    > 说明：使用纯 OpenAI API Key 也可正常派单执行，但顶栏的「5h / 7d 订阅剩余额度」进度条可能显示不可用；`⚡ Fast Mode` 取决于账号与模型权限。
-3. **Python 3.10 及以上版本**（用于创建插件独立的 `.venv` 虚拟环境，不会污染全局 Python）：
-   - macOS 系统自带的 `/usr/bin/python3` 通常为 3.9，无法直接运行，推荐提前用 Homebrew 安装 `brew install python@3.12`（或 `uv` / `miniconda`）。
+3. **Python 3.10 及以上版本**（仅 MCP 服务端本体需要，用于创建插件独立的 `.venv` 虚拟环境，不会污染全局 Python）：
+   - 官方 `mcp>=1.26.0` SDK 硬性要求 Python 3.10+，推荐用 Homebrew 安装 `brew install python@3.12`（或 `uv` / `miniconda`），`setup.sh` 会自动建好 `.venv`。
+   - **关于 macOS 系统自带的 Python 3.9**：后台等待脚本 `bin/wait_dispatch.py` 与 Stop Hook `bin/reaudit_stop_hook.py`（及其依赖的后端核心模块）均已专门**向下兼容 Python 3.9**，无需修改系统自带 `/usr/bin/python3` 即可在终端/沙箱直接运行。
 
 ---
 

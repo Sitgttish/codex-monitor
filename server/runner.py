@@ -203,9 +203,9 @@ class Runner:
                     create(out)
                     stdout, stderr = create(events), create(err)
                     # Gate execv on a 1-byte token written ONLY after PID & birth time
-                    # are durably persisted. If the server crashes before commit, EOF exits
-                    # the gate cleanly without ever launching Codex.
-                    gated_args = [sys.executable, "-c", GATE_EXEC_CODE, str(gate_r), *args]
+                    # are durably persisted. Run Python in isolated mode (-I -S) so
+                    # project-local startup files in cwd can never execute before Codex's sandbox.
+                    gated_args = [sys.executable, "-I", "-S", "-c", GATE_EXEC_CODE, str(gate_r), *args]
                     proc = subprocess.Popen(
                         gated_args,
                         cwd=cwd,

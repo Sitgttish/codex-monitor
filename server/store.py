@@ -335,6 +335,7 @@ def rollout_turns(path):
                 turns.append(
                     dict(
                         **(context or base),
+                        origin_work_dir=base.get("work_dir") or "",
                         prompt=clip(prompt, 64_000),
                         prompt_line_count=len(prompt.splitlines()),
                         time=seconds(event.get("timestamp")),
@@ -425,7 +426,7 @@ class Store:
                 continue
             if r.get("thread_id") != thread_id:
                 continue
-            raw_dir = r.get("work_dir")
+            raw_dir = r.get("origin_work_dir") if r.get("source") == "bridge_historical" and r.get("origin_work_dir") else r.get("work_dir")
             if not isinstance(raw_dir, str) or not raw_dir.strip():
                 continue
             p = Path(raw_dir).expanduser()
