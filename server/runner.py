@@ -232,16 +232,26 @@ class Runner:
             stdin_dir=tmp_dir,
         )
 
-    def approve(self, dispatch_id, model=None, effort=None, sandbox=None, fast_mode=None):
+    def approve(self, dispatch_id, model=None, effort=None, sandbox=None, fast_mode=None, provider=None):
         store = self.store
         with store.transaction():
             rec = store.record(dispatch_id)
             require_state(rec, "pending_approval")
-            prov = normalize_provider(rec.get("provider"), default=PROVIDER_CODEX)
+            old_prov = normalize_provider(rec.get("provider"), default=PROVIDER_CODEX)
+            prov = normalize_provider(provider, default=old_prov) if provider is not None else old_prov
+            switched_provider = prov != old_prov
+            old_record_path = store.record_path(dispatch_id, provider=old_prov) if switched_provider else None
+            old_prompt_path = store.prompt_path(dispatch_id, provider=old_prov) if switched_provider else None
+            if switched_provider:
+                rec["provider"] = prov
+                rec["resume_session_id"] = None
+                rec["resolved_model"] = None
+                if prov == PROVIDER_CLAUDE_AGY:
+                    rec["fast_mode"] = False
             for key, value in (("model", model), ("effort", effort), ("sandbox", sandbox), ("fast_mode", fast_mode)):
                 if value is not None:
                     rec[key] = value
-            rec["fast_mode"] = rec.get("fast_mode", False)
+            rec["fast_mode"] = bool(rec.get("fast_mode", False)) if prov == PROVIDER_CODEX else False
 
             cwd = rec["work_dir"]
             if not Path(cwd).is_absolute() or not Path(cwd).is_dir() or Path(cwd).resolve() != Path(cwd):
@@ -281,6 +291,8 @@ class Runner:
                 else:
                     launch = self._prepare_codex_launch(rec, dispatch_id, cwd, resume)
 
+                if switched_provider:
+                    store._ensure_safe_dir(store.dispatch_dir_for(prov), create=True)
                 prompt_path = store.prompt_path(dispatch_id, provider=prov)
                 if prompt_path.is_symlink():
                     raise ValueError("Refusing symbolic link for prompt file")
@@ -291,6 +303,10 @@ class Runner:
                     sf = Path(launch["settings_file"])
                     if not sf.is_symlink():
                         sf.unlink(missing_ok=True)
+                if switched_provider:
+                    new_prompt = store.prompt_path(dispatch_id, provider=prov)
+                    if not new_prompt.is_symlink():
+                        new_prompt.unlink(missing_ok=True)
                 raise
 
             out, events, err = launch["out"], launch["events"], launch["err"]
@@ -306,7 +322,19 @@ class Runner:
             )
             if launch.get("settings_file"):
                 rec["settings_file"] = str(launch["settings_file"])
-            store.write_record(rec)
+            if switched_provider and old_record_path is not None and not old_record_path.is_symlink():
+                old_raw = old_record_path.read_text(encoding="utf-8") if old_record_path.is_file() else None
+                old_record_path.unlink(missing_ok=True)
+                try:
+                    store.write_record(rec)
+                except BaseException:
+                    if old_raw is not None:
+                        atomic_write(old_record_path, old_raw)
+                    raise
+                if old_prompt_path is not None and not old_prompt_path.is_symlink():
+                    old_prompt_path.unlink(missing_ok=True)
+            else:
+                store.write_record(rec)
             proc = None
             lease = None
             gate_w = None

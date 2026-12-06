@@ -14,7 +14,25 @@ export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
 
 export type ViewMode = 'overview' | 'detail';
 
-export type SurfaceMode = 'pane' | 'global' | 'inline';
+export type SurfaceMode = 'pane' | 'global' | 'inline' | 'offer';
+
+export interface OfferPayload {
+  surface?: 'offer';
+  summary: string;
+  task_tier: string;
+  task_tier_label: string;
+  provider: DispatchProvider;
+  model: string;
+  effort: EffortLevel;
+  sandbox: SandboxMode;
+  fast_mode?: boolean;
+  routing_reason: string;
+  quota_summary?: string;
+  advisory?: string;
+  work_dir?: string;
+  resume_session_id?: string | null;
+  context_hint?: string;
+}
 
 export type InlineState = 'loading' | 'ready' | 'error' | 'cancelled';
 
@@ -175,6 +193,8 @@ export interface PendingDispatchCard {
   effort: EffortLevel;
   sandbox: SandboxMode;
   fast_mode?: boolean;
+  task_tier?: string | null;
+  routing_reason?: string;
   gemini_model: string;
   created_at: string;
   status: DispatchStatus;
@@ -265,6 +285,8 @@ export interface DispatchRound {
   effort: string;
   sandbox: SandboxMode | string;
   fast_mode?: boolean;
+  task_tier?: string | null;
+  routing_reason?: string;
   work_dir: string;
   objective: string;
   human_summary?: string;
@@ -374,4 +396,6 @@ export interface UiCallbacks {
   onOpenFile: (filePath: string) => void;
   onOpenExternalLink: (url: string) => void;
   onCopyText: (text: string, label: string) => void;
+  onOfferAccept?: (offer: OfferPayload) => Promise<void>;
+  onOfferDismiss?: (offer: OfferPayload) => Promise<void>;
 }

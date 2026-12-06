@@ -7,6 +7,7 @@ import type {
   InlineState,
   MonitorListState,
   NoticeBanner,
+  OfferPayload,
   Preferences,
   QuotaSnapshot,
   SessionDetail,
@@ -34,8 +35,11 @@ let ready = false;
 let revision = 0;
 let busy = 0;
 let queue: Promise<void> = Promise.resolve();
-const bootInline = document.documentElement.dataset.bootSurface === 'inline';
+const bootSurface = document.documentElement.dataset.bootSurface;
+const bootInline = bootSurface === 'inline';
+const bootOffer = bootSurface === 'offer';
 let isInlineApproval = bootInline;
+let isOfferSurface = bootOffer;
 let inlineDispatchId: string | null = null;
 let inlineState: InlineState = 'loading';
 let inlineMessage = bootInline ? '正在准备待审批派单卡片...' : '';
@@ -50,7 +54,13 @@ function engineLabel(provider?: DispatchProvider | null): string {
 
 function syncSurface() {
   const canNotify = Boolean(app.getHostCapabilities()?.message);
-  const surface: SurfaceMode = isInlineApproval ? 'inline' : canNotify ? 'pane' : 'global';
+  const surface: SurfaceMode = isOfferSurface
+    ? 'offer'
+    : isInlineApproval
+      ? 'inline'
+      : canNotify
+        ? 'pane'
+        : 'global';
   document.documentElement.dataset.surface = surface;
   view.setSurfaceInfo({
     surface,
@@ -350,6 +360,7 @@ const view = new MonitorView(document.querySelector<HTMLElement>('#app')!, {
       }
       await call('app_approve_dispatch', {
         ...serverArgs,
+        provider,
         fast_mode: provider === 'claude_agy' ? false : serverArgs.fast_mode,
       });
       await refreshAfterAction();
@@ -509,6 +520,18 @@ const view = new MonitorView(document.querySelector<HTMLElement>('#app')!, {
     }
     view.showToast(`已复制${label}`);
   }); },
+  onOfferAccept: async offer => {
+    const label = engineLabel(offer.provider);
+    const resumePart = offer.resume_session_id ? `，resume_session_id=${offer.resume_session_id}` : '';
+    const text = `✓ 同意弹出派单卡（按自动路由：${label} / ${offer.model} / ${offer.effort}，task_tier=${offer.task_tier}${resumePart}）。请直接调用 propose_codex_dispatch 弹出审批卡。`;
+    const ok = await message(text);
+    if (!ok) throw new Error('未能发送派单确认');
+  },
+  onOfferDismiss: async offer => {
+    const text = `✕ 跳过本次${offer.task_tier_label || '审查'}派单，先不弹出审批卡。`;
+    const ok = await message(text);
+    if (!ok) throw new Error('未能发送跳过确认');
+  },
 });
 
 let launchState: MonitorListState | undefined;
@@ -557,6 +580,16 @@ app.ontoolresult = res => {
   }
   const data = res.structuredContent;
   if (!data) return;
+  if (bootOffer || data.surface === 'offer') {
+    isOfferSurface = true;
+    isInlineApproval = false;
+    stopInlinePolling();
+    stopQuotaPolling();
+    syncSurface();
+    view.setViewMode('detail');
+    view.setOfferPayload(data as unknown as OfferPayload);
+    return;
+  }
   const inline = bootInline || data.surface === 'inline_approval'
     || (typeof data.dispatch_id === 'string' && !data.list_state);
   const id = typeof data.selected_dispatch_id === 'string' ? data.selected_dispatch_id
@@ -638,6 +671,9 @@ await run(async () => {
   view.setAutoFollow(prefs.auto_follow);
   applyTheme();
   ready = true;
+  if (isOfferSurface) {
+    return;
+  }
   timer = window.setInterval(() => {
     if (busy || !ready || disposed) return;
     if (isInlineApproval && (inlineState !== 'ready' || !inlineDispatchId)) return;

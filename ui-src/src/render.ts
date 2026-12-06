@@ -10,6 +10,7 @@ import type {
   ModelOption,
   MonitorListState,
   NoticeBanner,
+  OfferPayload,
   PendingDispatchCard,
   QuotaSnapshot,
   QuotaWindow,
@@ -271,6 +272,8 @@ export class MonitorView {
   private boundDispatchId: string | null = null;
   private boundSessionKey: string | null = null;
   private noticeBanners = new Map<string, NoticeBanner>();
+  private offerPayload: OfferPayload | null = null;
+  private offerStatus: 'idle' | 'busy' | 'accepted' | 'dismissed' = 'idle';
 
   private collapsedProjects = new Set<string>();
   private expandedPrompts = new Set<string>();
@@ -570,6 +573,40 @@ export class MonitorView {
           else this.setNoticeBanner(null);
           break;
         }
+        case 'offer-accept': {
+          if (this.offerPayload && this.offerStatus === 'idle' && this.callbacks.onOfferAccept) {
+            this.offerStatus = 'busy';
+            this.renderMain(false);
+            void this.callbacks.onOfferAccept(this.offerPayload).then(
+              () => {
+                this.offerStatus = 'accepted';
+                this.renderMain(false);
+              },
+              () => {
+                this.offerStatus = 'idle';
+                this.renderMain(false);
+              },
+            );
+          }
+          break;
+        }
+        case 'offer-dismiss': {
+          if (this.offerPayload && this.offerStatus === 'idle' && this.callbacks.onOfferDismiss) {
+            this.offerStatus = 'busy';
+            this.renderMain(false);
+            void this.callbacks.onOfferDismiss(this.offerPayload).then(
+              () => {
+                this.offerStatus = 'dismissed';
+                this.renderMain(false);
+              },
+              () => {
+                this.offerStatus = 'idle';
+                this.renderMain(false);
+              },
+            );
+          }
+          break;
+        }
       }
     });
 
@@ -582,14 +619,43 @@ export class MonitorView {
       const draft = this.drafts.get(id);
       if (!draft) return;
       if (field === 'model') {
-        draft.model = el.value;
+        const rawVal = el.value;
+        let nextProv: DispatchProvider = draft.provider;
+        let nextModel = rawVal;
+        const sepIdx = rawVal.indexOf('::');
+        if (sepIdx > 0) {
+          const prefix = rawVal.slice(0, sepIdx);
+          if (prefix === 'claude_agy' || prefix === 'codex') {
+            nextProv = prefix;
+            nextModel = rawVal.slice(sepIdx + 2);
+          }
+        }
+        const switchedProv = nextProv !== draft.provider;
+        draft.provider = nextProv;
+        draft.model = nextModel;
+        if (nextProv === 'claude_agy') {
+          draft.fast_mode = false;
+        }
         const pool =
-          draft.provider === 'claude_agy'
+          nextProv === 'claude_agy'
             ? (this.listState?.available_models_by_provider?.claude_agy ?? CLAUDE_FALLBACK_MODELS)
             : (this.listState?.available_models_by_provider?.codex ?? this.listState?.available_models ?? []);
-        const mMeta = pool.find((m) => m.slug === el.value);
-        if (mMeta?.efforts?.length && !mMeta.efforts.includes(draft.effort)) {
-          draft.effort = mMeta.default_effort || mMeta.efforts[0];
+        const mMeta = pool.find((m) => m.slug === nextModel);
+        const validEfforts =
+          mMeta?.efforts?.length
+            ? mMeta.efforts
+            : nextProv === 'claude_agy'
+              ? CLAUDE_EFFORTS
+              : DEFAULT_EFFORTS;
+        if (!validEfforts.includes(draft.effort)) {
+          draft.effort =
+            mMeta?.default_effort && validEfforts.includes(mMeta.default_effort)
+              ? mMeta.default_effort
+              : validEfforts.includes('high')
+                ? 'high'
+                : validEfforts[0];
+        } else if (switchedProv && nextProv === 'codex' && !validEfforts.includes(draft.effort)) {
+          draft.effort = 'high';
         }
         this.renderMain(false);
       }
@@ -1398,7 +1464,64 @@ export class MonitorView {
     `;
   }
 
+  public setOfferPayload(offer: OfferPayload | null): void {
+    this.offerPayload = offer;
+    this.offerStatus = 'idle';
+    if (this.surface === 'offer') {
+      this.renderMain(false);
+    }
+  }
+
+  private renderOfferBar(): string {
+    const o = this.offerPayload;
+    if (!o) {
+      return `
+        <div class="cm-offer-bar">
+          <div class="cm-offer-summary">正在准备派单建议...</div>
+        </div>
+      `;
+    }
+    const prov = providerOf(o);
+    const isClaude = prov === 'claude_agy';
+    const targetName = providerName(prov);
+    const busy = this.offerStatus === 'busy';
+    const done = this.offerStatus === 'accepted' || this.offerStatus === 'dismissed';
+    return `
+      <article class="cm-offer-bar ${done ? 'is-done' : ''}" data-provider="${escapeHtml(prov)}">
+        <div class="cm-offer-top">
+          <div class="cm-offer-title-group">
+            <span class="cm-offer-kicker">✦ 派单建议 · ${escapeHtml(o.task_tier_label || o.task_tier)}</span>
+            <span class="cm-engine-pill ${isClaude ? 'claude' : 'codex'}">${providerIcon(prov, true)}<span>${escapeHtml(targetName)} · ${escapeHtml(o.model)} (${escapeHtml(o.effort)}) · ${providerSubscription(prov)}</span></span>
+          </div>
+          <div class="cm-offer-btns">
+            ${
+              this.offerStatus === 'accepted'
+                ? `<span class="cm-offer-state is-accepted">${ICONS.check}<span>已确认，正在弹出派单卡...</span></span>`
+                : this.offerStatus === 'dismissed'
+                  ? `<span class="cm-offer-state is-dismissed">${ICONS.x}<span>已跳过本次派单</span></span>`
+                  : `<button type="button" class="cm-btn cm-btn-reject cm-offer-btn" data-action="offer-dismiss" ${busy ? 'disabled' : ''}>
+                      ${ICONS.x}<span>跳过</span>
+                    </button>
+                    <button type="button" class="cm-btn cm-btn-approve cm-offer-btn" data-action="offer-accept" ${busy ? 'disabled' : ''}>
+                      ${ICONS.check}<span>${busy ? '确认中...' : '弹出派单卡'}</span>
+                    </button>`
+            }
+          </div>
+        </div>
+        <div class="cm-offer-summary">${escapeHtml(o.summary)}</div>
+        <div class="cm-offer-foot">
+          <span class="cm-offer-reason">${escapeHtml(o.routing_reason)}${o.quota_summary ? ` · ${escapeHtml(o.quota_summary)}` : ''}</span>
+          ${done ? '' : '<span class="cm-offer-hint">不阻塞聊天：可先继续追问，决定后再点 ✓ / ✕</span>'}
+        </div>
+      </article>
+    `;
+  }
+
   private renderTimeline(autoScroll: boolean): void {
+    if (this.surface === 'offer') {
+      this.timelineInnerEl.innerHTML = this.renderOfferBar();
+      return;
+    }
     if (this.surface === 'inline' && (this.inlineState !== 'ready' || !this.inlineDispatchId)) {
       const title =
         this.inlineState === 'error'
@@ -1569,44 +1692,59 @@ export class MonitorView {
   }
 
   private renderPendingApprovalRound(round: DispatchRound): string {
-    const prov = providerOf(round);
-    const isClaude = prov === 'claude_agy';
-    const targetName = providerName(prov);
+    const origProv = providerOf(round);
+    const origIsClaude = origProv === 'claude_agy';
     const draft = this.drafts.get(round.dispatch_id) ?? {
-      provider: prov,
-      model: round.model || (isClaude ? 'claude-opus-5-5' : 'gpt-6-astra'),
+      provider: origProv,
+      model: round.model || (origIsClaude ? 'claude-opus-5-5' : 'gpt-6-astra'),
       effort: ((round.effort as EffortLevel) || 'high'),
       sandbox: round.sandbox === 'workspace-write' ? 'workspace-write' : 'read-only',
-      fast_mode: !isClaude && Boolean(round.fast_mode),
+      fast_mode: !origIsClaude && Boolean(round.fast_mode),
       showReject: false,
       rejectReason: '',
     };
+    const prov = draft.provider;
+    const isClaude = prov === 'claude_agy';
+    const targetName = providerName(prov);
+    const switchedProv = prov !== origProv;
     const busy = this.busyDispatches.has(round.dispatch_id);
-    const models: ModelOption[] = isClaude
-      ? (this.listState?.available_models_by_provider?.claude_agy?.length
-          ? this.listState.available_models_by_provider.claude_agy
-          : CLAUDE_FALLBACK_MODELS)
-      : (this.listState?.available_models?.length
-          ? this.listState.available_models
-          : [
-              { slug: 'gpt-6.2-astra', display_name: 'GPT-6.2-Astra', description: '', efforts: DEFAULT_EFFORTS, provider: 'codex' },
-              { slug: 'gpt-6.2-sol', display_name: 'GPT-6.2-Sol', description: '', efforts: DEFAULT_EFFORTS, provider: 'codex' },
-              { slug: 'gpt-6-astra', display_name: 'GPT-6-Astra', description: '', efforts: DEFAULT_EFFORTS, provider: 'codex' },
-              { slug: 'gpt-6-luna', display_name: 'GPT-6-Luna', description: '', efforts: DEFAULT_EFFORTS, provider: 'codex' },
-            ]);
-
-    const hasDraftModel = models.some((m) => m.slug === draft.model);
+    const claudeModels: ModelOption[] = this.listState?.available_models_by_provider?.claude_agy?.length
+      ? this.listState.available_models_by_provider.claude_agy
+      : CLAUDE_FALLBACK_MODELS;
+    const codexModels: ModelOption[] = this.listState?.available_models_by_provider?.codex?.length
+      ? this.listState.available_models_by_provider.codex
+      : this.listState?.available_models?.length
+        ? this.listState.available_models
+        : [
+            { slug: 'gpt-6.2-astra', display_name: 'GPT-6.2-Astra', description: '', efforts: DEFAULT_EFFORTS, provider: 'codex' },
+            { slug: 'gpt-6.2-sol', display_name: 'GPT-6.2-Sol', description: '', efforts: DEFAULT_EFFORTS, provider: 'codex' },
+            { slug: 'gpt-6-astra', display_name: 'GPT-6-Astra', description: '', efforts: DEFAULT_EFFORTS, provider: 'codex' },
+            { slug: 'gpt-6-luna', display_name: 'GPT-6-Luna', description: '', efforts: DEFAULT_EFFORTS, provider: 'codex' },
+          ];
+    const activePool = isClaude ? claudeModels : codexModels;
+    const currentKey = `${prov}::${draft.model}`;
+    const hasDraftModel = activePool.some((m) => m.slug === draft.model);
+    const claudeOptionsHtml = claudeModels
+      .map((m) => {
+        const val = `claude_agy::${m.slug}`;
+        return `<option value="${escapeHtml(val)}" ${val === currentKey ? 'selected' : ''}>${escapeHtml(`${m.display_name} (${m.slug})`)}</option>`;
+      })
+      .join('');
+    const codexOptionsHtml = codexModels
+      .map((m) => {
+        const val = `codex::${m.slug}`;
+        return `<option value="${escapeHtml(val)}" ${val === currentKey ? 'selected' : ''}>${escapeHtml(m.slug)}</option>`;
+      })
+      .join('');
     const modelOptionsHtml = [
       ...(!hasDraftModel
-        ? [`<option value="${escapeHtml(draft.model)}" selected>${escapeHtml(draft.model)}</option>`]
+        ? [`<option value="${escapeHtml(currentKey)}" selected>${escapeHtml(draft.model)}</option>`]
         : []),
-      ...models.map(
-        (m) =>
-          `<option value="${escapeHtml(m.slug)}" ${m.slug === draft.model ? 'selected' : ''}>${escapeHtml(isClaude ? `${m.display_name} (${m.slug})` : m.slug)}</option>`,
-      ),
+      `<optgroup label="Google 订阅 · Claude">${claudeOptionsHtml}</optgroup>`,
+      `<optgroup label="ChatGPT Pro · Codex (GPT-6)">${codexOptionsHtml}</optgroup>`,
     ].join('');
 
-    const activeModelMeta = models.find((m) => m.slug === draft.model);
+    const activeModelMeta = activePool.find((m) => m.slug === draft.model);
     const supported = isClaude
       ? (activeModelMeta?.efforts?.length ? activeModelMeta.efforts : CLAUDE_EFFORTS)
       : (activeModelMeta?.efforts?.length ? activeModelMeta.efforts : DEFAULT_EFFORTS);
@@ -1673,9 +1811,15 @@ export class MonitorView {
               ${contextFilesHtml}
             </div>
 
+            ${
+              round.routing_reason
+                ? `<div class="cm-routing-reason"><span>✦ 自动路由：${escapeHtml(round.routing_reason)}</span></div>`
+                : ''
+            }
+
             <div class="cm-approval-controls">
               <label class="cm-control-field">
-                <span class="cm-control-label">${targetName} 模型</span>
+                <span class="cm-control-label">执行模型（GPT / Claude）</span>
                 <select class="cm-select" data-draft-id="${escapeHtml(round.dispatch_id)}" data-draft-field="model" ${busy ? 'disabled' : ''}>
                   ${modelOptionsHtml}
                 </select>
@@ -1705,6 +1849,12 @@ export class MonitorView {
                   : ''
               }
             </div>
+
+            ${
+              switchedProv && round.resume_session_id
+                ? `<div class="cm-routing-reason"><span>✦ 已切换执行引擎（${escapeHtml(providerName(origProv))} → ${escapeHtml(targetName)}），批准后将自动新开会话（不续接原引擎旧线程）。</span></div>`
+                : ''
+            }
 
             ${
               isWrite

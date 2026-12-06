@@ -1,8 +1,8 @@
 {
   "name": "codex-monitor",
   "displayName": "Codex Monitor",
-  "description": "Real-time dual-engine Antigravity × Codex & Claude (via agy CLI) monitor, 0-token quota dashboard, and one-click dispatch approval panel.",
-  "version": "2.2.0",
+  "description": "Real-time dual-engine Antigravity × Codex & Claude (via agy CLI) monitor, quota-aware 4-tier auto-routing, non-blocking ✓/✕ dispatch offer bar, and single-card cross-engine approval panel.",
+  "version": "2.3.0",
   "author": {
     "name": "Jianyu Ren",
     "url": "https://github.com/Sitgttish"
@@ -11,8 +11,8 @@
   "repository": "https://github.com/Sitgttish/codex-monitor",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "打开 Codex Monitor 面板，查看最近的 Codex 派单记录与实时额度",
-    "检查待审批的 Codex 派单并查看实时执行进度",
-    "帮我准备一个只读的 Codex 深度分析任务，发送到 Codex Monitor 等待审批"
+    "打开 Codex Monitor 面板，查看最近的 Codex 与 Claude 派单记录与实时额度",
+    "检查待审批的派单并查看实时执行进度",
+    "帮我准备一个只读的深度代码审查任务，按实时额度自动路由发送到 Codex Monitor 审批"
   ]
 }

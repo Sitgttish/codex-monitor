@@ -2840,3 +2840,140 @@ html[data-surface='inline'] .cm-timeline-inner,
   opacity: 0.45;
   margin: 0 2px;
 }
+
+/* ==========================================================================
+   Quota-Aware Routing Banner & Non-Blocking Offer Mini-Bar
+   ========================================================================== */
+
+.cm-routing-reason {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--cm-text-secondary);
+  background: var(--cm-bg-subtle, rgba(128, 128, 128, 0.08));
+  border: 1px solid var(--cm-border);
+}
+
+html[data-surface='offer'],
+html[data-surface='offer'] body {
+  height: auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: visible;
+}
+
+html[data-surface='offer'] .cm-shell {
+  display: block;
+  height: auto;
+  min-height: 0;
+}
+
+html[data-surface='offer'] .cm-rail,
+html[data-surface='offer'] .cm-rail-backdrop,
+html[data-surface='offer'] .cm-topbar {
+  display: none !important;
+}
+
+html[data-surface='offer'] .cm-main,
+html[data-surface='offer'] .cm-timeline {
+  height: auto;
+  min-height: 0;
+  overflow: visible;
+  padding: 4px 6px;
+}
+
+html[data-surface='offer'] .cm-timeline-inner {
+  max-width: none;
+  gap: 0;
+}
+
+.cm-offer-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--cm-border);
+  background: var(--cm-bg-surface);
+}
+
+.cm-offer-bar.is-done {
+  opacity: 0.78;
+}
+
+.cm-offer-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cm-offer-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cm-offer-kicker {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--cm-text-primary);
+}
+
+.cm-offer-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.cm-offer-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.cm-offer-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.cm-offer-state.is-accepted {
+  color: #15803d;
+}
+
+[data-theme='dark'] .cm-offer-state.is-accepted {
+  color: #4ade80;
+}
+
+.cm-offer-state.is-dismissed {
+  color: var(--cm-text-tertiary);
+}
+
+.cm-offer-summary {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--cm-text-primary);
+}
+
+.cm-offer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--cm-text-tertiary);
+}
+
+.cm-offer-hint {
+  white-space: nowrap;
+}

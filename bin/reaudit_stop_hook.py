@@ -66,6 +66,13 @@ EAGER_PROPOSE_TOOLS = frozenset(
     }
 )
 
+EAGER_OFFER_TOOLS = frozenset(
+    {
+        "mcp_codex-monitor_monitor_offer_dispatch_prompt",
+        "mcp_codex_monitor_monitor_offer_dispatch_prompt",
+    }
+)
+
 IGNORED_DIR_COMPONENTS = frozenset({"_handoffs", "notify_queue", ".git"})
 
 CONFIG_BASENAMES = frozenset(
@@ -302,15 +309,21 @@ def _normalize_monitor_tool(tc: dict[str, Any], *, from_full: bool) -> tuple[str
     if name == "call_mcp_tool":
         server = _decode_compact_str(args.get("ServerName"), from_full=from_full) or ""
         tool = _decode_compact_str(args.get("ToolName"), from_full=from_full) or ""
-        if server in MONITOR_SERVER_NAMES and tool in ("get_codex_dispatch_result", "propose_codex_dispatch"):
+        if server in MONITOR_SERVER_NAMES and tool in (
+            "get_codex_dispatch_result",
+            "propose_codex_dispatch",
+            "offer_dispatch_prompt",
+        ):
             return (tool, args)
         return ("other_mcp", args)
     if name in EAGER_RESULT_TOOLS:
         return ("get_codex_dispatch_result", args)
     if name in EAGER_PROPOSE_TOOLS:
         return ("propose_codex_dispatch", args)
+    if name in EAGER_OFFER_TOOLS:
+        return ("offer_dispatch_prompt", args)
     # Reject bare unnamespaced get_codex_dispatch_result / propose_codex_dispatch without server identity.
-    if name in ("get_codex_dispatch_result", "propose_codex_dispatch"):
+    if name in ("get_codex_dispatch_result", "propose_codex_dispatch", "offer_dispatch_prompt"):
         return ("unqualified_codex_tool", args)
     return (name, args)
 
@@ -1017,6 +1030,19 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
     current_turn_planners = [pe for pe in planner_events if pe["row"] > last_user_row]
     if not current_turn_planners:
         return {}
+
+    def _planner_called_offer(pe: dict[str, Any]) -> bool:
+        tcs, from_full = _resolved_tool_calls(pe)
+        results = pe["generic_results"]
+        for tc_idx, tc in enumerate(tcs):
+            tname, _ = _normalize_monitor_tool(tc, from_full=from_full)
+            if tname == "offer_dispatch_prompt":
+                if tc_idx < len(results) and results[tc_idx]["status"] == "DONE" and not results[tc_idx]["error"]:
+                    return True
+        return False
+
+    if any(_planner_called_offer(pe) for pe in current_turn_planners):
+        return {}
     closing_text, closing_ok = _resolved_text(current_turn_planners[-1])
     if not closing_ok:
         return {}
@@ -1085,7 +1111,10 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
         prev_offer_uncertain = False
         if idx > 0 and prev_last_planner is not None and prev_last_planner["row"] > explicit_users[idx - 1]["row"]:
             prev_text, prev_ok = _resolved_text(prev_last_planner)
-            if not prev_ok:
+            if _planner_called_offer(prev_last_planner):
+                prev_offer = True
+                prior_first_pass_offered = True
+            elif not prev_ok:
                 unverifiable_history_for_tier2 = True
                 prev_offer_uncertain = True
             elif _is_closing_audit_offer(prev_text):
@@ -1117,7 +1146,7 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
                     break
             if prev_reply is not None:
                 pt, pok = _resolved_text(prev_reply)
-                last_prev_offer = pok and _is_closing_audit_offer(pt)
+                last_prev_offer = _planner_called_offer(prev_reply) or (pok and _is_closing_audit_offer(pt))
         if _is_user_opt_out(last_user_input, after_offer=last_prev_offer):
             any_opt_out = True
             last_opt_out_row = last_user_row
@@ -1168,11 +1197,10 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
             "decision": "continue",
             "reason": (
                 f"[{prov_label} Re-Audit Guard] You modified code/config files ({shown}) in this turn after reading "
-                f"a completed {prov_label} dispatch result, without proposing a follow-up dispatch or asking the user "
-                f"about a verification re-audit. Before concluding, add one concise bold closing line asking "
-                f"the user whether to pop a read-only {prov_label} verification card (ask first, then pop the card "
-                "once they confirm), or briefly state why a re-audit is unnecessary (e.g., trivial/cosmetic "
-                "edit or already converged)."
+                f"a completed {prov_label} dispatch result, without proposing a follow-up dispatch or offering a verification "
+                f"re-audit. Before concluding, call `offer_dispatch_prompt(task_tier='closure_reaudit', ...)` to render "
+                f"the non-blocking ✓ / ✕ bar (or add one concise bold closing question), or briefly state why a re-audit "
+                "is unnecessary (e.g., trivial/cosmetic edit or already converged)."
             ),
         }
 
@@ -1256,9 +1284,9 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
         "reason": (
             f"[Codex First-Pass Audit Guard] You made substantial logic code edits in this turn "
             f"({len(seen_t2)} file(s), ~{tier2_changed_lines} changed lines: {shown}) in a conversation "
-            "that has not consulted Codex yet. Before concluding, add one concise bold closing line asking "
-            "the user whether to pop a read-only Codex first-pass audit card (ask first, then pop the card "
-            "once they confirm), or briefly note why an audit is unnecessary (e.g., purely mechanical refactor)."
+            "that has not consulted Codex/Claude yet. Before concluding, call `offer_dispatch_prompt(task_tier='routine_audit', ...)` "
+            "to render the non-blocking ✓ / ✕ bar (or add one concise bold closing question), or briefly note why "
+            "an audit is unnecessary (e.g., purely mechanical refactor)."
         ),
     }
 

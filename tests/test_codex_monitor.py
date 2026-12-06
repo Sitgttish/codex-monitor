@@ -792,6 +792,8 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
                 "propose_codex_dispatch",
                 "get_codex_dispatch_result",
                 "list_codex_dispatches",
+                "recommend_dispatch_route",
+                "offer_dispatch_prompt",
             }
             hidden = {
                 "app_" + k
@@ -821,8 +823,10 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
             )
             prop = tools["propose_codex_dispatch"]
             self.assertEqual(prop.meta, {"ui": {"resourceUri": INLINE_URI}})
+            offer = tools["offer_dispatch_prompt"]
+            self.assertEqual(offer.meta, {"ui": {"resourceUri": "ui://codex-monitor/offer.html"}})
             resources = {str(r.uri): r for r in (await client.list_resources()).resources}
-            self.assertEqual(set(resources), {URI, INLINE_URI})
+            self.assertEqual(set(resources), {URI, INLINE_URI, "ui://codex-monitor/offer.html"})
             resource = resources[URI]
             self.assertEqual(resource.meta, {"ui": {"prefersBorder": False}})
             self.assertEqual(resource.mimeType, "text/html;profile=mcp-app")
@@ -2854,6 +2858,135 @@ print({sample_json!r})
             err_res = aq.refresh_live(force=True)
         self.assertIn("Unexpected error", err_res["error"])
         self.assertFalse(aq._refreshing)
+
+    def test_quota_aware_routing_and_nonblocking_offer(self):
+        from server.routing import recommend_route
+        from server.server import create_server
+
+        healthy_codex = {
+            "available": True,
+            "primary": {"window_minutes": 300, "remaining_percent": 82.0, "reset_expired": False},
+            "secondary": {"window_minutes": 10080, "remaining_percent": 65.0, "reset_expired": False},
+        }
+        tight_codex = {
+            "available": True,
+            "primary": {"window_minutes": 300, "remaining_percent": 40.0, "reset_expired": False},
+            "secondary": {"window_minutes": 10080, "remaining_percent": 8.0, "reset_expired": False},
+        }
+        healthy_claude = {
+            "available": True,
+            "primary": {"window_minutes": 300, "remaining_percent": 90.0, "reset_expired": False},
+            "secondary": {"window_minutes": 10080, "remaining_percent": 85.0, "reset_expired": False},
+        }
+
+        # 1. routine_audit prefers Google Claude Opus 5.5 (high), fast_mode=False
+        r1 = recommend_route("routine_audit", codex_quota=healthy_codex, claude_quota=healthy_claude, claude_available=True)
+        self.assertEqual((r1["provider"], r1["model"], r1["effort"], r1["fast_mode"]), ("claude_agy", "claude-opus-5-5", "high", False))
+
+        # 2. closure_reaudit: resuming Codex thread when Codex tight -> switches to fresh Claude & clears resume
+        r2 = recommend_route(
+            "closure_reaudit",
+            codex_quota=tight_codex,
+            claude_quota=healthy_claude,
+            claude_available=True,
+            resume_session_id="11111111-2222-3333-4444-555555555555",
+            resume_provider="codex",
+        )
+        self.assertEqual((r2["provider"], r2["model"], r2["effort"], r2["clear_resume"]), ("claude_agy", "claude-opus-5-5", "high", True))
+
+        # 3. closure_reaudit: resuming Codex thread when Codex healthy -> GPT-6.2 Sol (high)
+        r3 = recommend_route(
+            "closure_reaudit",
+            codex_quota=healthy_codex,
+            claude_quota=healthy_claude,
+            claude_available=True,
+            resume_session_id="11111111-2222-3333-4444-555555555555",
+            resume_provider="codex",
+        )
+        self.assertEqual((r3["provider"], r3["model"], r3["effort"], r3["clear_resume"]), ("codex", "gpt-6.2-sol", "high", False))
+
+        # 4. final_signoff: healthy -> Astra ultra; tight -> Astra high
+        r4_ok = recommend_route("final_signoff", codex_quota=healthy_codex, claude_quota=healthy_claude, claude_available=True)
+        self.assertEqual((r4_ok["provider"], r4_ok["model"], r4_ok["effort"]), ("codex", "gpt-6.2-astra", "ultra"))
+        r4_tight = recommend_route("final_signoff", codex_quota=tight_codex, claude_quota=healthy_claude, claude_available=True)
+        self.assertEqual((r4_tight["provider"], r4_tight["model"], r4_tight["effort"]), ("codex", "gpt-6.2-astra", "high"))
+
+        # 5. heavy_impl when Codex tight adds advisory
+        r5 = recommend_route("heavy_impl", codex_quota=tight_codex, claude_quota=healthy_claude, claude_available=True)
+        self.assertEqual((r5["provider"], r5["model"], r5["sandbox"]), ("codex", "gpt-6.2-astra", "workspace-write"))
+        self.assertTrue(bool(r5["advisory"]))
+
+        # 6. End-to-end MCP tools: offer_dispatch_prompt & propose_codex_dispatch(task_tier=...)
+        mcp = create_server(self.store)
+        tools = {t.name: t.fn for t in mcp._tool_manager.list_tools()}
+        with patch.object(self.store.quota, "read_cached_or_rollout", return_value=tight_codex), \
+             patch.object(self.store.claude_quota, "read_cached", return_value=healthy_claude), \
+             patch("server.server.agy_available", return_value=True):
+            offer_res = tools["offer_dispatch_prompt"](
+                summary="复核本次路由模块改动",
+                task_tier="routine_audit",
+                work_dir=str(self.work_a),
+            )
+            self.assertEqual(offer_res.structuredContent["surface"], "offer")
+            self.assertEqual(offer_res.structuredContent["provider"], "claude_agy")
+            self.assertEqual(offer_res.structuredContent["model"], "claude-opus-5-5")
+
+            prop_res = tools["propose_codex_dispatch"](
+                objective="Auto-routed audit",
+                prompt="Please inspect server/routing.py for edge cases.",
+                work_dir=str(self.work_a),
+                task_tier="routine_audit",
+            )
+            sc = prop_res.structuredContent
+            self.assertEqual(sc["provider"], "claude_agy")
+            self.assertEqual(sc["model"], "claude-opus-5-5")
+            self.assertEqual(sc["effort"], "high")
+            self.assertEqual(sc["fast_mode"], False)
+            self.assertIn("Claude Opus 5.5", sc["routing_reason"])
+            detail = self.store.detail(sc["session_key"])
+            self.assertEqual(detail["rounds"][0]["task_tier"], "routine_audit")
+            self.assertIn("Claude Opus 5.5", detail["rounds"][0]["routing_reason"])
+
+        # 7. Cross-provider switching at approval time (Claude -> Codex & Codex -> Claude)
+        rec_c = self.store.propose(
+            objective="Switch Claude to Codex",
+            prompt="Check routing edge cases",
+            work_dir=str(self.work_a),
+            model="claude-opus-5-5",
+            effort="high",
+            sandbox="read-only",
+            context_summary="",
+            context_files=[],
+            resume_session_id=None,
+            gemini_model="Gemini 4 Neon",
+            provider="claude_agy",
+        )
+        old_c_rec = self.store.record_path(rec_c["dispatch_id"], provider="claude_agy")
+        old_c_prompt = self.store.prompt_path(rec_c["dispatch_id"], provider="claude_agy")
+        self.assertTrue(old_c_rec.is_file())
+
+        with patch.object(self.runner, "_prepare_codex_launch", return_value={
+            "args": ["/usr/bin/true"],
+            "env": dict(os.environ),
+            "out": self.store.log_dir / "fake-switch.md",
+            "events": self.store.log_dir / "fake-switch.events.jsonl",
+            "err": self.store.log_dir / "fake-switch.stderr.log",
+            "stdin_payload": None,
+            "settings_file": None,
+        }):
+            switched = self.runner.approve(
+                rec_c["dispatch_id"],
+                model="gpt-6.2-astra",
+                effort="high",
+                sandbox="read-only",
+                fast_mode=False,
+                provider="codex",
+            )
+        self.assertEqual(switched["provider"], "codex")
+        self.assertEqual(switched["model"], "gpt-6.2-astra")
+        self.assertFalse(old_c_rec.exists())
+        self.assertFalse(old_c_prompt.exists())
+        self.assertTrue(self.store.record_path(rec_c["dispatch_id"], provider="codex").is_file())
 
 
 if __name__ == "__main__":

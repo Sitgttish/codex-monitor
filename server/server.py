@@ -13,17 +13,26 @@ from mcp.server.fastmcp import FastMCP
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from server.claude_agy import PROVIDER_CLAUDE_AGY, PROVIDER_CODEX, normalize_provider, provider_display_name
+from server.claude_agy import (
+    PROVIDER_CLAUDE_AGY,
+    PROVIDER_CODEX,
+    agy_available,
+    normalize_provider,
+    provider_display_name,
+)
 from server.events import clip
+from server.routing import normalize_task_tier, recommend_route
 from server.runner import Runner
 from server.store import Store, pick
 
 ROOT = Path(__file__).resolve().parents[1]
 URI = "ui://codex-monitor/app.html"
 INLINE_URI = "ui://codex-monitor/inline.html"
+OFFER_URI = "ui://codex-monitor/offer.html"
 MIME = "text/html;profile=mcp-app"
 APP = {"ui": {"visibility": ["app"]}}
 INLINE = {"ui": {"resourceUri": INLINE_URI}}
+OFFER = {"ui": {"resourceUri": OFFER_URI}}
 OPEN = {
     "ui": {"resourceUri": URI},
     "com.google.antigravity/ui": {
@@ -70,6 +79,18 @@ def create_server(store=None):
             return html.replace("<html", '<html data-boot-surface="inline"', 1)
         return html
 
+    @mcp.resource(
+        OFFER_URI,
+        name="Codex Monitor Dispatch Offer",
+        mime_type=MIME,
+        meta={"ui": {"prefersBorder": False}},
+    )
+    def offer_html() -> str:
+        html = Path(os.getenv("CODEX_MONITOR_HTML") or ROOT / "ui/app.html").read_text(encoding="utf-8")
+        if "<html" in html and "data-boot-surface=" not in html:
+            return html.replace("<html", '<html data-boot-surface="offer"', 1)
+        return html
+
     @mcp.tool(meta=OPEN, title="Open Codex Monitor")
     def open_codex_monitor(
         dispatch_id: str | None = None,
@@ -114,6 +135,72 @@ def create_server(store=None):
             f"Codex Monitor: {state['total_sessions']} Gemini sessions, {state['pending_count']} pending, {state['running_count']} running.",
         )
 
+    def _resolve_resume_provider(resume_session_id: str | None) -> str | None:
+        if not resume_session_id:
+            return None
+        idx = store.index()
+        if resume_session_id in idx["threads_by_provider"].get(PROVIDER_CLAUDE_AGY, set()):
+            return PROVIDER_CLAUDE_AGY
+        if resume_session_id in idx["threads_by_provider"].get(PROVIDER_CODEX, set()):
+            return PROVIDER_CODEX
+        return None
+
+    @mcp.tool(title="Recommend Dispatch Route")
+    def recommend_dispatch_route(
+        task_tier: str = "routine_audit",
+        resume_session_id: str | None = None,
+    ) -> types.CallToolResult:
+        """Read live cached Codex + Google Claude quota and return the recommended engine/model/effort (0 quota)."""
+        codex_q = store.quota.read_cached_or_rollout()
+        claude_q = store.claude_quota.read_cached()
+        route = recommend_route(
+            task_tier,
+            codex_quota=codex_q,
+            claude_quota=claude_q,
+            claude_available=agy_available(),
+            resume_session_id=resume_session_id,
+            resume_provider=_resolve_resume_provider(resume_session_id),
+        )
+        return result(route, json.dumps(route, ensure_ascii=False))
+
+    @mcp.tool(meta=OFFER, title="Offer Dispatch Prompt")
+    def offer_dispatch_prompt(
+        summary: str,
+        task_tier: str = "routine_audit",
+        work_dir: str = "",
+        resume_session_id: str | None = None,
+        context_hint: str = "",
+    ) -> types.CallToolResult:
+        """Render a compact, non-blocking inline ✓ / ✕ confirmation bar in chat (0 quota, no disk writes).
+
+        The user can freely keep chatting and ask follow-up questions before clicking ✓ (pop approval card)
+        or ✕ (skip this round). Always end the turn immediately after calling this tool so the mini-bar stays visible.
+        """
+        codex_q = store.quota.read_cached_or_rollout()
+        claude_q = store.claude_quota.read_cached()
+        route = recommend_route(
+            task_tier,
+            codex_quota=codex_q,
+            claude_quota=claude_q,
+            claude_available=agy_available(),
+            resume_session_id=resume_session_id,
+            resume_provider=_resolve_resume_provider(resume_session_id),
+        )
+        payload = dict(
+            surface="offer",
+            summary=clip(summary, 320),
+            work_dir=clip(work_dir, 256),
+            resume_session_id=None if route["clear_resume"] else resume_session_id,
+            context_hint=clip(context_hint, 200),
+            **route,
+        )
+        return result(
+            payload,
+            f"Non-blocking dispatch offer bar rendered ({route['task_tier_label']} -> "
+            f"{provider_display_name(route['provider'])} / {route['model']} / {route['effort']}). "
+            "End this turn immediately without extra trailing tool calls so the ✓ / ✕ bar stays visible.",
+        )
+
     @mcp.tool(meta=INLINE, title="Propose Codex Dispatch")
     def propose_codex_dispatch(
         objective: str,
@@ -130,29 +217,70 @@ def create_server(store=None):
         source_conversation: str | None = None,
         fast_mode: bool = False,
         provider: str = PROVIDER_CODEX,
+        task_tier: str | None = None,
+        routing_reason: str = "",
     ) -> types.CallToolResult:
         """Prepare a 0-quota proposal for explicit user approval in Codex Monitor.
 
-        Supports `provider="codex"` (default, OpenAI GPT-6 via ChatGPT Pro) and
+        Supports `provider="codex"` (default, OpenAI GPT-6 via ChatGPT Pro),
         `provider="claude_agy"` (Claude Opus 5.5 / Sonnet 5.5 via Google subscription
-        `agy` CLI, with `model="claude-opus-5-5"` or `"claude-sonnet-5-5"`,
-        `effort="low"|"medium"|"high"`, and `fast_mode=False`).
+        `agy` CLI), or quota-aware auto-routing via `task_tier`
+        (`routine_audit` | `closure_reaudit` | `heavy_impl` | `final_signoff`) with
+        `provider="auto"` or `model="auto"` (or schema defaults).
         """
+        norm_tier = normalize_task_tier(task_tier)
+        eff_provider = provider
+        eff_model = model
+        eff_effort = effort
+        eff_sandbox = sandbox
+        eff_fast = fast_mode
+        eff_resume = resume_session_id
+        eff_reason = routing_reason
+
+        if norm_tier is not None:
+            codex_q = store.quota.read_cached_or_rollout()
+            claude_q = store.claude_quota.read_cached()
+            route = recommend_route(
+                norm_tier,
+                codex_quota=codex_q,
+                claude_quota=claude_q,
+                claude_available=agy_available(),
+                resume_session_id=resume_session_id,
+                resume_provider=_resolve_resume_provider(resume_session_id),
+            )
+            wants_auto = (
+                str(provider).strip().lower() == "auto"
+                or str(model).strip().lower() == "auto"
+                or (provider == PROVIDER_CODEX and model == "gpt-6-astra")
+            )
+            if wants_auto:
+                eff_provider = route["provider"]
+                eff_model = route["model"]
+                eff_effort = route["effort"]
+                eff_sandbox = route["sandbox"] if sandbox == "read-only" else sandbox
+                eff_fast = False if not fast_mode else (fast_mode if eff_provider == PROVIDER_CODEX else False)
+                if route["clear_resume"]:
+                    eff_resume = None
+            if not eff_reason:
+                eff_reason = route["routing_reason"]
+
         rec = store.propose(
             objective,
             prompt,
             work_dir,
-            model,
-            effort,
-            sandbox,
+            eff_model,
+            eff_effort,
+            eff_sandbox,
             context_summary,
             context_files,
-            resume_session_id,
+            eff_resume,
             gemini_model,
             human_summary=human_summary,
             source_conversation=source_conversation,
-            fast_mode=fast_mode,
-            provider=provider,
+            fast_mode=eff_fast,
+            provider=eff_provider,
+            task_tier=norm_tier,
+            routing_reason=eff_reason,
         )
         ident = rec["dispatch_id"]
         prov = rec["provider"]
@@ -162,13 +290,18 @@ def create_server(store=None):
             dict(
                 dispatch_id=ident,
                 provider=prov,
+                model=rec["model"],
+                effort=rec["effort"],
+                fast_mode=rec["fast_mode"],
+                task_tier=rec.get("task_tier"),
+                routing_reason=rec.get("routing_reason", ""),
                 session_key=session_key,
                 status=rec["status"],
                 surface="inline_approval",
                 selected_dispatch_id=ident,
                 selected_session_key=session_key,
             ),
-            f"Proposal {ident} ({provider_display_name(prov)}) is pending_approval and rendered as an inline approval card in chat. "
+            f"Proposal {ident} ({provider_display_name(prov)} / {rec['model']} / {rec['effort']}) is pending_approval and rendered as an inline approval card in chat. "
             "End this turn immediately without extra trailing tool calls so the inline card stays expanded "
             "and visible to the user. Once the user approves (or if you need background watching from global/WeChat), "
             f"run `python3 {waiter_cmd} {ident}` as a background task.",
@@ -290,8 +423,11 @@ def create_server(store=None):
         effort: str | None = None,
         sandbox: str | None = None,
         fast_mode: bool | None = None,
+        provider: str | None = None,
     ) -> types.CallToolResult:
-        return transition(await asyncio.to_thread(runner.approve, dispatch_id, model, effort, sandbox, fast_mode))
+        return transition(
+            await asyncio.to_thread(runner.approve, dispatch_id, model, effort, sandbox, fast_mode, provider)
+        )
 
     @mcp.tool(meta=APP)
     def app_reject_dispatch(dispatch_id: str, reason: str = "") -> types.CallToolResult:

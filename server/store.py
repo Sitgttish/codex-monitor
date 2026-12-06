@@ -57,11 +57,11 @@ PREFERENCES = {"auto_follow": True, "theme_override": "system"}
 TERMINAL = {"completed", "rejected", "failed", "cancelled"}
 ROUND_FIELDS = """dispatch_id provider status created_at approved_at started_at finished_at model resolved_model effort sandbox fast_mode work_dir
     objective human_summary source_conversation context_summary context_files prompt prompt_line_count
-    thread_id resume_session_id gemini_model steps
+    task_tier routing_reason thread_id resume_session_id gemini_model steps
     command_count web_search_count file_change_count tool_count usage final_reply final_reply_truncated output_file events_file exit_code reject_reason
     error_message failure_reason warnings pid duration_seconds""".split()
 CARD_FIELDS = """dispatch_id provider resume_session_id project_name work_dir objective human_summary source_conversation
-    context_summary context_files prompt prompt_line_count model resolved_model effort sandbox fast_mode gemini_model created_at status""".split()
+    context_summary context_files prompt prompt_line_count model resolved_model effort sandbox fast_mode task_tier routing_reason gemini_model created_at status""".split()
 DETAIL_FIELDS = """session_key provider thread_id project_name work_dir title human_summary source_conversation
     status model resolved_model effort sandbox fast_mode""".split()
 PAYLOAD_LIMIT = 465_000
@@ -683,6 +683,8 @@ class Store:
         source_conversation=None,
         fast_mode=False,
         provider=PROVIDER_CODEX,
+        task_tier=None,
+        routing_reason="",
     ):
         prov = normalize_provider(provider)
         resolved_model = None
@@ -743,6 +745,8 @@ class Store:
             effort=effort,
             sandbox=sandbox,
             fast_mode=bool(fast_mode) if prov == PROVIDER_CODEX else False,
+            task_tier=task_tier,
+            routing_reason=clip(routing_reason, 512) if routing_reason else "",
             context_summary=context_summary,
             context_files=context_files or [],
             resume_session_id=resume_session_id,
@@ -1019,6 +1023,8 @@ class Store:
             gemini_model=clip(rec.get("gemini_model"), 160),
             fast_mode=bool(rec.get("fast_mode", False)) if prov == PROVIDER_CODEX else False,
             resolved_model=rec.get("resolved_model"),
+            task_tier=rec.get("task_tier"),
+            routing_reason=clip(rec.get("routing_reason"), 512).strip(),
         )
         if preview != prompt and rec["source"] == "bridge_interactive":
             row["prompt_file"] = str(self.prompt_path(rec["dispatch_id"], provider=prov))

@@ -1,22 +1,30 @@
 # Codex Collaboration & Proactive Dispatch Discipline
 
-You have the **Codex Monitor** plugin (`codex-monitor_monitor`) available for high-rigor OpenAI Codex collaboration. Do not wait passively for the user to remember Codex at critical engineering checkpoints.
+You have **Codex Monitor** (`codex-monitor_monitor`) for dual-engine cross-family collaboration (**OpenAI Codex / ChatGPT Pro** + **Claude Opus/Sonnet 5.5 / Google subscription**). Do not wait passively at critical engineering checkpoints.
 
-## Interaction Style: Ask First, Then Pop Card
-- At any trigger below, **do not silently skip Codex**, and **do not unilaterally call `propose_codex_dispatch`** unless the user already asked you to dispatch.
-- Instead, finish your local edits/tests and end your reply with **one concise, bold closing question** stating what Codex would check or build (plus whether it resumes the same `thread_id` in the same `work_dir` or starts a fresh thread).
-- Once the user says yes (e.g., "yes" / "go ahead" / "挂吧" / "可以" / "好"), immediately read/follow the bundled `codex-delegate` skill, call `propose_codex_dispatch(...)` to render the inline approval card, and end that turn immediately without trailing tool calls so the card stays expanded.
+## Ask First, Then Pop Card (Non-Blocking ✓ / ✕)
+- Never silently skip a trigger below, and never call `propose_codex_dispatch` unprompted unless the user already asked to dispatch.
+- Finish local edits/tests first, then call **`offer_dispatch_prompt(summary=..., task_tier=..., work_dir=..., resume_session_id=...)`** (0-quota, non-blocking inline ✓ / ✕ mini-bar that shows the live quota-aware recommended model) and **end that turn immediately** with no trailing tool calls so the ✓ / ✕ bar stays visible while the user can still freely chat and ask follow-up questions before deciding. (Fallback to one concise bold closing question only if `offer_dispatch_prompt` is unavailable.)
+- Once the user clicks **✓** (or confirms "挂吧" / "可以" / "好"), follow `codex-expert-delegate`, call `propose_codex_dispatch(..., task_tier=...)`, and **end that turn immediately** with no trailing tool calls so the inline approval card stays expanded.
+- If the user clicks **✕** (or declines), acknowledge in one brief line and stop for this change set.
 
-## 5 Proactive Triggers (Works Even If User Never Mentioned Codex)
-1. **Post-Audit Closure (Tier 1 — Highest Priority)**: If this conversation already received a Codex audit/review and you then made substantive code or config edits to fix its findings, once local tests pass you **must** ask at the end of your reply whether to pop a read-only follow-up verification card (resuming the same `thread_id` when in the same verified `work_dir`).
-2. **Substantial First-Pass Code Change (Tier 2 — Even Without Prior Codex)**: Even if the user never mentioned Codex, once you finish a substantial logic implementation/refactor (e.g., ≥ 60 changed lines in 1+ logic files, or ≥ 3 logic files with ≥ 25 changed lines, OR even smaller multi-file edits touching security/permissions, financial/pricing math, state machines, or sync logic), ask at the end of your reply whether to pop a read-only Codex first-pass audit card.
-3. **Major Architecture / High-Risk Kickoff**: Before creating a new plugin/service or changing core architecture, security/permission gates, or critical sync/deployment scripts, ask whether to run a read-only Codex red-team review first.
-4. **2-Round Debugging / Proof Stall**: If the same bug, failing test, or formal proof remains unresolved after 2 local attempts, offer to package the verified state for Codex diagnosis.
-5. **Heavy Standalone Implementation**: For a large, cleanly bounded coding module suited to Codex, offer to dispatch it.
+## Default 4-Tier Quota-Aware Routing (Enforced Automatically via `task_tier`)
+- **Always `fast_mode=False` by default** (never silently turn on 2× priority burn unless the user explicitly asks for Fast Mode).
+- **`routine_audit`** (常规首轮红队/代码审查): prefer Google-pool `claude-opus-5-5` (`high`, defensive audit phrasing so Anthropic guardrails never downgrade); fall back to `gpt-6.2-astra` (`high`) if Claude is unavailable.
+- **`closure_reaudit`** (二/三轮闭合复查): prefer Google-pool `claude-opus-5-5` (`high`) when Codex quota is tight (<20% weekly or <15% 5h) or starting fresh; otherwise `gpt-6.2-sol` (`high`, 75% cheaper than Astra).
+- **`final_signoff`** (核心架构首审 / 形式化证明 / 一锤定音终审): `gpt-6.2-astra` (`ultra` when Codex quota is healthy; `high` when tight).
+- **`heavy_impl`** (重活独立模块实操写代码): `gpt-6.2-astra` (`high`, `workspace-write`) when Codex quota is healthy; when Codex quota is tight, advise completing locally with Gemini Neon/Carbon first and sending Claude a read-only audit.
+
+## 5 Proactive Triggers (Even If User Never Mentioned Codex)
+1. **Post-Audit Closure (Tier 1 → `closure_reaudit`)**: After fixing findings from an earlier audit in this conversation and passing local tests, offer a read-only follow-up verification card.
+2. **Substantial First-Pass Change (Tier 2 → `routine_audit`)**: After a substantial logic edit (≥ 60 changed lines in 1+ logic files, ≥ 3 logic files with ≥ 25 changed lines, or smaller multi-file edits to security/permissions, financial/pricing math, state machines, or sync logic), offer a read-only first-pass audit card.
+3. **Major Architecture / High-Risk Kickoff (`final_signoff`)**: Before creating a new plugin/service or changing core architecture, security/permission gates, or cross-machine sync scripts, offer a read-only red-team review first.
+4. **2-Round Stall (`routine_audit` / `final_signoff`)**: If the same bug, failing test, or formal proof stays unresolved after 2 local attempts, offer expert diagnosis.
+5. **Heavy Standalone Module (`heavy_impl`)**: For a large, cleanly bounded module suited to an external specialist, offer to dispatch it (respecting live quota).
 
 ## Brakes (Never Spam)
-- **Converged = Stop**: If a follow-up verification round returns 0 blocking/P0 issues, close the loop cleanly—do not propose a third round.
-- **Ask Once for First-Pass**: If you already offered a first-pass audit earlier in this conversation and the user moved on or declined, do not keep asking on subsequent ordinary edits.
-- **Respect Opt-Out**: If the user declines or says "不用找 Codex / 跳过复审", do not ask again for the current change set.
-- **Skip Trivial Work**: Never ask for pure Q&A, documentation/notes edits, pure CSS/styling or copy tweaks, or small 1–2 line safe mechanical edits.
-- **Anti-Recursion**: Never trigger on unattended or automated bridge-originated tasks unless `allow_codex_escalation: true` is explicitly set.
+- **Converged = Stop**: Stop after a re-audit returns 0 blocking/P0 issues.
+- **Ask Once (First-Pass)**: Do not re-offer first-pass audit on routine follow-up edits once offered.
+- **Respect Opt-Out**: Stop for the current change set if the user clicks ✕ or declines ("不用找 Codex / 跳过复审").
+- **Skip Trivial Work**: Never trigger on Q&A, doc/handoff/memory edits, CSS/copy tweaks, or 1–2 line mechanical edits.
+- **Anti-Recursion**: Never trigger on unattended or Dots/AgentBridge tasks unless `allow_codex_escalation: true`.
