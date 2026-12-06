@@ -808,6 +808,8 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
                     "save_preferences",
                     "get_quota",
                     "refresh_quota",
+                    "check_update",
+                    "install_update",
                 )
             }
             self.assertEqual(set(tools), visible | hidden)
@@ -2987,6 +2989,81 @@ print({sample_json!r})
         self.assertFalse(old_c_rec.exists())
         self.assertFalse(old_c_prompt.exists())
         self.assertTrue(self.store.record_path(rec_c["dispatch_id"], provider="codex").is_file())
+
+    def test_github_updater_check_cache_safety_and_install(self):
+        import io
+        import tarfile
+        from server.updater import check_for_update, install_update
+
+        plug = self.base / "mock-plugin"
+        data_dir = self.base / "mock-data"
+        (plug / "server").mkdir(parents=True)
+        (plug / "ui").mkdir(parents=True)
+        (plug / "bin").mkdir(parents=True)
+        (plug / "plugin.json").write_text(
+            json.dumps({"name": "codex-monitor", "version": "2.3.0", "repository": "https://github.com/Sitgttish/codex-monitor"}),
+            encoding="utf-8",
+        )
+        (plug / "server" / "server.py").write_text("# old\n", encoding="utf-8")
+        (plug / "ui" / "app.html").write_text("<html>old</html>", encoding="utf-8")
+
+        calls = []
+
+        def fake_fetch(url, timeout, max_bytes):
+            calls.append(url)
+            return json.dumps({"name": "codex-monitor", "version": "2.4.0"}).encode("utf-8")
+
+        # 1. First check hits network and caches
+        res1 = check_for_update(plug, data_dir, fetcher=fake_fetch)
+        self.assertTrue(res1["update_available"])
+        self.assertEqual((res1["current_version"], res1["latest_version"]), ("2.3.0", "2.4.0"))
+        self.assertFalse(res1["cached"])
+        self.assertEqual(len(calls), 1)
+
+        # 2. Second check uses 12h cache without network call
+        res2 = check_for_update(plug, data_dir, fetcher=fake_fetch)
+        self.assertTrue(res2["update_available"])
+        self.assertTrue(res2["cached"])
+        self.assertEqual(len(calls), 1)
+
+        # 3. Offline failure fails open cleanly
+        def fail_fetch(url, timeout, max_bytes):
+            raise OSError("offline")
+
+        res_off = check_for_update(plug, data_dir, force=True, fetcher=fail_fetch)
+        self.assertFalse(res_off["update_available"])
+        self.assertIn("offline", res_off["error"])
+
+        # 4. Path-traversal tarball is rejected before touching plugin files
+        bad_buf = io.BytesIO()
+        with tarfile.open(fileobj=bad_buf, mode="w:gz") as tf:
+            info = tarfile.TarInfo("codex-monitor-main/../evil.txt")
+            payload = b"bad"
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+        with self.assertRaises(ValueError):
+            install_update(plug, data_dir, downloader=lambda *_: bad_buf.getvalue())
+        self.assertEqual((plug / "server" / "server.py").read_text(encoding="utf-8"), "# old\n")
+
+        # 5. Valid tarball installs allowlisted files and preserves executable bit on bin/
+        good_buf = io.BytesIO()
+        with tarfile.open(fileobj=good_buf, mode="w:gz") as tf:
+            files = {
+                "codex-monitor-main/plugin.json": json.dumps({"name": "codex-monitor", "version": "2.4.0"}).encode(),
+                "codex-monitor-main/server/server.py": b"# new 2.4.0\n",
+                "codex-monitor-main/ui/app.html": b"<html>new 2.4.0</html>",
+                "codex-monitor-main/bin/wait_dispatch.py": b"#!/usr/bin/env python3\nprint('ok')\n",
+            }
+            for name, content in files.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(content)
+                tf.addfile(info, io.BytesIO(content))
+
+        inst = install_update(plug, data_dir, downloader=lambda *_: good_buf.getvalue())
+        self.assertTrue(inst["ok"])
+        self.assertEqual((inst["previous_version"], inst["new_version"]), ("2.3.0", "2.4.0"))
+        self.assertEqual((plug / "server" / "server.py").read_text(encoding="utf-8"), "# new 2.4.0\n")
+        self.assertTrue(os.access(plug / "bin" / "wait_dispatch.py", os.X_OK))
 
 
 if __name__ == "__main__":

@@ -167,6 +167,10 @@ function tool(name, args) {
       for (const r of [...detail.rounds, ...otherDetail.rounds]) if (r.dispatch_id === args.dispatch_id) { r.status = 'rejected'; }
       if (args.dispatch_id === round.dispatch_id) round.status = 'rejected';
       return {status:'rejected'};
+    case 'app_check_update':
+      return {current_version:'2.3.0', latest_version:'2.3.0', update_available:false, checked_at:'2026-12-06T20:00:00Z', repo_url:'https://github.com/Sitgttish/codex-monitor', cached:true, error:null};
+    case 'app_install_update':
+      return {ok:true, previous_version:'2.3.0', new_version:'2.4.0', message:'updated'};
     default: assert.fail('Unexpected tool ' + name);
   }
 }

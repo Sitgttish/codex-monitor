@@ -24,6 +24,7 @@ from server.events import clip
 from server.routing import normalize_task_tier, recommend_route
 from server.runner import Runner
 from server.store import Store, pick
+from server.updater import check_for_update, install_update
 
 ROOT = Path(__file__).resolve().parents[1]
 URI = "ui://codex-monitor/app.html"
@@ -446,6 +447,16 @@ def create_server(store=None):
         auto_follow: bool | None = None, theme_override: str | None = None
     ) -> types.CallToolResult:
         return result(store.save_preferences(auto_follow, theme_override), "Preferences saved")
+
+    @mcp.tool(meta=APP)
+    async def app_check_update(force: bool = False) -> types.CallToolResult:
+        info = await asyncio.to_thread(check_for_update, ROOT, store.data_dir, force=bool(force))
+        return result(info, json.dumps(info, ensure_ascii=False))
+
+    @mcp.tool(meta=APP)
+    async def app_install_update() -> types.CallToolResult:
+        res = await asyncio.to_thread(install_update, ROOT, store.data_dir)
+        return result(res, res["message"])
 
     return mcp
 

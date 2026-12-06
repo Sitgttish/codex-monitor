@@ -12,6 +12,7 @@ import type {
   QuotaSnapshot,
   SessionDetail,
   SurfaceMode,
+  UpdateInfo,
 } from './types';
 
 const app = new App({ name: 'Codex Monitor', version: '1.0.0' }, {});
@@ -532,6 +533,10 @@ const view = new MonitorView(document.querySelector<HTMLElement>('#app')!, {
     const ok = await message(text);
     if (!ok) throw new Error('未能发送跳过确认');
   },
+  onInstallUpdate: async () => {
+    const res = await call<{ ok: boolean; new_version: string; message: string }>('app_install_update');
+    return res.message;
+  },
 });
 
 let launchState: MonitorListState | undefined;
@@ -702,6 +707,14 @@ await run(async () => {
         const snapshot = await call<QuotaSnapshot>('app_get_quota');
         if (ready && !disposed && version === quotaRevision) setQuota(snapshot, 'codex');
       } catch { /* The standalone quota check does not affect dispatch synchronization. */ }
+    }
+    if (!isInlineApproval && !isOfferSurface && ready && !disposed) {
+      try {
+        const info = await call<UpdateInfo>('app_check_update', { force: false });
+        if (ready && !disposed && info?.update_available) {
+          view.setUpdateInfo(info);
+        }
+      } catch { /* Offline or GitHub unreachable: fail silently. */ }
     }
   }
 });

@@ -21,6 +21,7 @@ import type {
   SurfaceMode,
   ToolStep,
   UiCallbacks,
+  UpdateInfo,
   ViewMode,
 } from './types';
 
@@ -249,6 +250,7 @@ export class MonitorView {
   private timelineEl!: HTMLElement;
   private timelineInnerEl!: HTMLElement;
   private toastEl!: HTMLElement;
+  private updateToastEl!: HTMLElement;
 
   // View state
   private listState: MonitorListState | null = null;
@@ -274,6 +276,10 @@ export class MonitorView {
   private noticeBanners = new Map<string, NoticeBanner>();
   private offerPayload: OfferPayload | null = null;
   private offerStatus: 'idle' | 'busy' | 'accepted' | 'dismissed' = 'idle';
+  private updateInfo: UpdateInfo | null = null;
+  private updateDismissed = false;
+  private updateState: 'idle' | 'installing' | 'installed' = 'idle';
+  private updateInstalledMsg = '';
 
   private collapsedProjects = new Set<string>();
   private expandedPrompts = new Set<string>();
@@ -368,6 +374,7 @@ export class MonitorView {
         </main>
 
         <div class="cm-toast" role="status" aria-live="polite"></div>
+        <div class="cm-update-toast" role="status" aria-live="polite" hidden></div>
       </div>
     `;
 
@@ -390,6 +397,7 @@ export class MonitorView {
     this.timelineEl = this.root.querySelector('.cm-timeline')!;
     this.timelineInnerEl = this.root.querySelector('.cm-timeline-inner')!;
     this.toastEl = this.root.querySelector('.cm-toast')!;
+    this.updateToastEl = this.root.querySelector('.cm-update-toast')!;
 
     this.bindShellEvents();
   }
@@ -602,6 +610,30 @@ export class MonitorView {
               () => {
                 this.offerStatus = 'idle';
                 this.renderMain(false);
+              },
+            );
+          }
+          break;
+        }
+        case 'dismiss-update': {
+          this.updateDismissed = true;
+          this.renderUpdateToast();
+          break;
+        }
+        case 'install-update': {
+          if (this.updateState === 'idle' && this.callbacks.onInstallUpdate) {
+            this.updateState = 'installing';
+            this.renderUpdateToast();
+            void this.callbacks.onInstallUpdate().then(
+              (msg) => {
+                this.updateState = 'installed';
+                this.updateInstalledMsg = msg || '更新完成，请在 Antigravity 中刷新 Codex Monitor MCP 以生效。';
+                this.renderUpdateToast();
+              },
+              (err: unknown) => {
+                this.updateState = 'idle';
+                this.renderUpdateToast();
+                this.showToast(err instanceof Error ? `更新失败：${err.message}` : '更新失败，请稍后重试', 4500);
               },
             );
           }
@@ -1461,6 +1493,54 @@ export class MonitorView {
           </div>
         </div>
       </article>
+    `;
+  }
+
+  public setUpdateInfo(info: UpdateInfo | null): void {
+    this.updateInfo = info;
+    if (info?.update_available) {
+      this.updateDismissed = false;
+    }
+    this.renderUpdateToast();
+  }
+
+  private renderUpdateToast(): void {
+    const info = this.updateInfo;
+    if (
+      !info ||
+      !info.update_available ||
+      this.updateDismissed ||
+      this.surface === 'inline' ||
+      this.surface === 'offer'
+    ) {
+      this.updateToastEl.hidden = true;
+      this.updateToastEl.innerHTML = '';
+      return;
+    }
+    this.updateToastEl.hidden = false;
+    if (this.updateState === 'installed') {
+      this.updateToastEl.innerHTML = `
+        <div class="cm-update-toast-head">
+          <span class="cm-update-toast-title">${ICONS.check}<span>已更新至 v${escapeHtml(info.latest_version)}</span></span>
+          <button type="button" class="cm-icon-btn cm-update-close" data-action="dismiss-update" title="关闭">${ICONS.x}</button>
+        </div>
+        <div class="cm-update-toast-desc">${escapeHtml(this.updateInstalledMsg)}</div>
+      `;
+      return;
+    }
+    const busy = this.updateState === 'installing';
+    this.updateToastEl.innerHTML = `
+      <div class="cm-update-toast-head">
+        <span class="cm-update-toast-title">${ICONS.sparkle}<span>Codex Monitor v${escapeHtml(info.latest_version)} 可更新</span></span>
+        <button type="button" class="cm-icon-btn cm-update-close" data-action="dismiss-update" title="稍后再说" ${busy ? 'disabled' : ''}>${ICONS.x}</button>
+      </div>
+      <div class="cm-update-toast-desc">当前版本 v${escapeHtml(info.current_version)} · 来自 GitHub 最新版</div>
+      <div class="cm-update-toast-actions">
+        <a class="cm-btn cm-btn-ghost cm-update-btn" href="${escapeHtml(info.repo_url)}" data-external-link="${escapeHtml(info.repo_url)}">查看</a>
+        <button type="button" class="cm-btn cm-btn-approve cm-update-btn" data-action="install-update" ${busy ? 'disabled' : ''}>
+          ${busy ? '正在更新...' : '一键更新'}
+        </button>
+      </div>
     `;
   }
 

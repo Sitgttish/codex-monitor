@@ -34,6 +34,16 @@ export interface OfferPayload {
   context_hint?: string;
 }
 
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  checked_at: string;
+  repo_url: string;
+  cached?: boolean;
+  error?: string | null;
+}
+
 export type InlineState = 'loading' | 'ready' | 'error' | 'cancelled';
 
 export interface ProviderInfo {
@@ -398,4 +408,5 @@ export interface UiCallbacks {
   onCopyText: (text: string, label: string) => void;
   onOfferAccept?: (offer: OfferPayload) => Promise<void>;
   onOfferDismiss?: (offer: OfferPayload) => Promise<void>;
+  onInstallUpdate?: () => Promise<string>;
 }

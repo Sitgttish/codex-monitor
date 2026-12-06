@@ -2977,3 +2977,73 @@ html[data-surface='offer'] .cm-timeline-inner {
 .cm-offer-hint {
   white-space: nowrap;
 }
+
+/* ==========================================================================
+   Bottom-Right Floating Update Toast (Pane / Global Surface Only)
+   ========================================================================== */
+
+.cm-update-toast {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 60;
+  width: min(300px, calc(100vw - 32px));
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--cm-border);
+  background: var(--cm-bg-surface);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.16);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cm-update-toast[hidden] {
+  display: none !important;
+}
+
+html[data-surface='inline'] .cm-update-toast,
+html[data-surface='offer'] .cm-update-toast {
+  display: none !important;
+}
+
+.cm-update-toast-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cm-update-toast-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--cm-text-primary);
+}
+
+.cm-update-close {
+  width: 24px;
+  height: 24px;
+}
+
+.cm-update-toast-desc {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--cm-text-secondary);
+}
+
+.cm-update-toast-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.cm-update-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+  text-decoration: none;
+}
