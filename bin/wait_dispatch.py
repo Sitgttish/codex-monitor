@@ -72,7 +72,7 @@ def main():
             sleep_for = min(args.poll, remaining)
         time.sleep(sleep_for)
     fields = (
-        "dispatch_id status thread_id exit_code output_file events_file reject_reason error_message".split()
+        "dispatch_id provider status thread_id model resolved_model exit_code output_file events_file reject_reason error_message failure_reason".split()
     )
     print(json.dumps(pick(rec, fields), ensure_ascii=False))
     return code

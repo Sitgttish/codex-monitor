@@ -9,7 +9,9 @@ const argMode = process.argv[2] || 'global';
 const pane = argMode === 'pane';
 const paneCross = argMode === 'pane-cross-session';
 const paneUnbound = argMode === 'pane-unbound';
-const inline = argMode === 'inline';
+const inline = argMode === 'inline' || argMode === 'claude-inline';
+const claudeInline = argMode === 'claude-inline';
+const claudeGlobal = argMode === 'claude-global';
 const inlineSafety = argMode === 'inline-safety';
 const threadLaunch = argMode === 'global-thread';
 const globalOverview = !pane && !paneCross && !paneUnbound && !inline && !inlineSafety && !threadLaunch;
@@ -69,15 +71,24 @@ globalThis.window = {
 const quota = { available: true, source: 'rollout_snapshot', plan_type: 'prolite', limit_id: 'codex',
   primary: {label:'周限额（7天）',window_minutes:10080,used_percent:5,remaining_percent:95,resets_at:null},
   secondary: null, captured_at: '2026-12-03T20:00:00Z' };
-const round = { dispatch_id: 'approved-id', round_number: 1, status: 'pending_approval', prompt: 'technical fixture prompt',
-  objective: 'Check the report', human_summary:'Show what changed in the report', source_conversation:'Report review',
-  prompt_line_count: 1, model: 'gpt-test', effort: 'high', sandbox: 'read-only', work_dir: '/workspace',
-  context_files: [], steps: [], command_count: 0, web_search_count: 0, file_change_count: 0, final_reply: '' };
+const claudeQuota = { available: true, provider: 'claude_agy', source: 'cached_cli', plan_type: 'google_subscription', limit_id: 'claude_and_gpt',
+  primary: {label:'5小时限额',window_minutes:300,used_percent:4,remaining_percent:96,resets_at:null,reset_state:'not_started'},
+  secondary: {label:'周限额（7天）',window_minutes:10080,used_percent:2,remaining_percent:98,resets_at:null,reset_state:'scheduled'},
+  captured_at: '2026-12-06T10:56:00Z', stale: false };
+const round = claudeInline
+  ? { dispatch_id: 'approved-id', provider: 'claude_agy', round_number: 1, status: 'pending_approval', prompt: 'claude fixture prompt',
+      objective: 'Claude architecture review', human_summary:'Check dual-engine isolation', source_conversation:'Claude review',
+      prompt_line_count: 1, model: 'claude-opus-5-5', resolved_model: 'claude-opus-5-5-high', effort: 'high', sandbox: 'read-only', fast_mode: false, work_dir: '/workspace',
+      context_files: [], steps: [], command_count: 0, web_search_count: 0, file_change_count: 0, tool_count: 0, final_reply: '' }
+  : { dispatch_id: 'approved-id', round_number: 1, status: 'pending_approval', prompt: 'technical fixture prompt',
+      objective: 'Check the report', human_summary:'Show what changed in the report', source_conversation:'Report review',
+      prompt_line_count: 1, model: 'gpt-test', effort: 'high', sandbox: 'read-only', work_dir: '/workspace',
+      context_files: [], steps: [], command_count: 0, web_search_count: 0, file_change_count: 0, final_reply: '' };
 const olderRound = { ...round, dispatch_id: 'older-id', round_number: 1, status: 'completed',
   objective: 'Earlier completed round', final_reply: 'done earlier' };
 const thread = '01234567-1234-7123-8123-0123456789ab';
-const detail = { session_key: 'session/approved-id', thread_id: thread, project_name: 'Report project', work_dir: '/workspace',
-  model: 'gpt-test', sandbox: 'read-only', title: round.objective, status: 'pending_approval', effort: 'high',
+const detail = { session_key: 'session/approved-id', provider: claudeInline ? 'claude_agy' : 'codex', thread_id: thread, project_name: 'Report project', work_dir: '/workspace',
+  model: round.model, sandbox: 'read-only', title: round.objective, status: 'pending_approval', effort: 'high',
   rounds: inline ? [olderRound, { ...round, round_number: 2 }] : [round] };
 const summary = { ...detail, rounds: undefined, updated_at:'', has_pending_approval: true, pending_dispatch_id:round.dispatch_id,
   human_summary: round.human_summary, source_conversation: round.source_conversation, latest_activity: '等待你审批' };
@@ -96,7 +107,22 @@ const state = { fingerprint:'a', updated_at:'',
   projects: [summary, other].map(session => ({project_name:session.project_name, work_dir:session.work_dir,
     sessions:[session], session_count:1, pending_count:Number(session.has_pending_approval),
     running_count:Number(session.status === 'running')})),
-  ...(pane ? {} : {quota}), total_sessions:2, pending_count: paneCross ? 2 : 1, running_count: paneCross ? 0 : 1 };
+  ...(pane ? {} : {quota}),
+  ...(claudeGlobal || claudeInline ? {
+    quota_by_provider: { codex: quota, claude_agy: claudeQuota },
+    providers: [
+      { id: 'codex', label: 'OpenAI Codex', subscription_label: 'ChatGPT Pro', available: true, supports_fast_mode: true, efforts: ['low','medium','high','xhigh','max','ultra'] },
+      { id: 'claude_agy', label: 'Claude (Antigravity)', subscription_label: 'Google 订阅', available: true, supports_fast_mode: false, efforts: ['low','medium','high'] },
+    ],
+    available_models_by_provider: {
+      codex: [{ slug: 'gpt-test', display_name: 'GPT-Test', description: '', efforts: ['low','medium','high','xhigh','max','ultra'], provider: 'codex' }],
+      claude_agy: [
+        { slug: 'claude-opus-5-5', display_name: 'Claude Opus 5.5', description: '', efforts: ['low','medium','high'], default_effort: 'high', provider: 'claude_agy' },
+        { slug: 'claude-sonnet-5-5', display_name: 'Claude Sonnet 5.5', description: '', efforts: ['low','medium','high'], default_effort: 'high', provider: 'claude_agy' },
+      ],
+    },
+  } : {}),
+  total_sessions:2, pending_count: paneCross ? 2 : 1, running_count: paneCross ? 0 : 1 };
 let inFlight = 0;
 let dispatchInFlight = 0;
 let maximum = 0;
@@ -121,9 +147,14 @@ function tool(name, args) {
       return detail;
     case 'app_get_fingerprint': return {fingerprint:state.fingerprint};
     case 'app_get_quota': return quota;
-    case 'app_refresh_quota': return quotaFailure ? {...quota, error:'offline'} : {
-      ...quota, source:'live_rpc', captured_at:'2026-12-03T20:01:00Z',
-    };
+    case 'app_refresh_quota':
+      if (args?.provider === 'claude_agy') {
+        return { ...claudeQuota, source: 'live_cli', captured_at: '2026-12-06T11:00:00Z',
+          quota_by_provider: { codex: quota, claude_agy: { ...claudeQuota, source: 'live_cli', captured_at: '2026-12-06T11:00:00Z' } } };
+      }
+      return quotaFailure ? {...quota, error:'offline'} : {
+        ...quota, source:'live_rpc', captured_at:'2026-12-03T20:01:00Z',
+      };
     case 'app_approve_dispatch':
       for (const r of [...detail.rounds, ...otherDetail.rounds]) if (r.dispatch_id === args.dispatch_id) { r.status = 'running'; r.pid = 123; }
       if (args.dispatch_id === round.dispatch_id) { round.status = 'running'; round.pid = 123; }
@@ -248,6 +279,34 @@ if (inline) {
   click('quota-pill');
   assert.equal(mode('detail'), 'true');
 }
+if (claudeInline) {
+  await until(() => timeline.innerHTML.includes('cm-approval-card'));
+  assert.match(timeline.innerHTML, /Claude · Google 订阅/);
+  assert.match(timeline.innerHTML, /claude-opus-5-5/);
+  assert.match(timeline.innerHTML, /claude-sonnet-5-5/);
+  assert.doesNotMatch(timeline.innerHTML, /gpt-6\.2-astra/, 'Claude draft must never leak Codex models');
+  assert.doesNotMatch(timeline.innerHTML, /data-draft-field="fastMode"/, 'Claude draft must hide Fast Mode');
+  assert.doesNotMatch(timeline.innerHTML, /value="ultra"/, 'Claude effort select must omit ultra');
+  assert.match(timeline.innerHTML, /同意并派发给 Claude/);
+  click('approve-dispatch', {dispatchId: round.dispatch_id});
+  await until(() => calls('app_approve_dispatch').length === 1 && log.some(r => r.method === 'ui/message'));
+  assert.equal(calls('app_approve_dispatch').at(-1).params.arguments.fast_mode, false);
+  assert.match(log.find(r => r.method === 'ui/message').params.content[0].text, /批准 Claude（Google 订阅）派单 approved-id/);
+  assert.match(timeline.innerHTML, /Claude 正在启动|Claude/);
+  process.exit(0);
+}
+
+if (claudeGlobal) {
+  await until(() => timeline.innerHTML.includes('Claude 剩余额度'));
+  assert.match(timeline.innerHTML, /Google 订阅/);
+  assert.match(timeline.innerHTML, /尚未开始计窗/);
+  assert.match(timeline.innerHTML, /刷新 Claude/);
+  click('refresh-quota', {provider: 'claude_agy'});
+  await until(() => element('.cm-toast').textContent === 'Claude 额度已实时校准');
+  assert.equal(calls('app_refresh_quota').at(-1).params.arguments.provider, 'claude_agy');
+  process.exit(0);
+}
+
 if (globalOverview) {
   assert.equal(focused, '');
   assert.equal(calls('app_get_session').length, 0);

@@ -1,3 +1,5 @@
+export type DispatchProvider = 'codex' | 'claude_agy';
+
 export type DispatchStatus =
   | 'pending_approval'
   | 'running'
@@ -15,6 +17,16 @@ export type ViewMode = 'overview' | 'detail';
 export type SurfaceMode = 'pane' | 'global' | 'inline';
 
 export type InlineState = 'loading' | 'ready' | 'error' | 'cancelled';
+
+export interface ProviderInfo {
+  id: DispatchProvider;
+  label: string;
+  subscription_label: string;
+  available: boolean;
+  unavailable_reason?: string | null;
+  supports_fast_mode: boolean;
+  efforts: EffortLevel[];
+}
 
 export interface SurfaceInfo {
   surface: SurfaceMode;
@@ -41,11 +53,13 @@ export interface QuotaWindow {
   remaining_percent: number;
   resets_at: number | null;
   reset_expired?: boolean;
+  reset_state?: string;
 }
 
 export interface QuotaSnapshot {
   available: boolean;
-  source: 'live_rpc' | 'rollout_snapshot' | 'cached_rpc' | 'unavailable';
+  provider?: DispatchProvider;
+  source: 'live_rpc' | 'rollout_snapshot' | 'cached_rpc' | 'live_cli' | 'cached_cli' | 'unavailable';
   plan_type: string | null;
   limit_id: string | null;
   primary: QuotaWindow | null;
@@ -57,7 +71,9 @@ export interface QuotaSnapshot {
   } | null;
   ordinary_usage_allowed?: boolean | null;
   captured_at: string | null;
+  stale?: boolean;
   error?: string | null;
+  quota_by_provider?: Partial<Record<DispatchProvider, QuotaSnapshot>>;
 }
 
 export interface UsageAggregate {
@@ -94,10 +110,12 @@ export interface ModelOption {
   description: string;
   default_effort?: EffortLevel;
   efforts: EffortLevel[];
+  provider?: DispatchProvider;
 }
 
 export interface SessionSummary {
   session_key: string;
+  provider?: DispatchProvider;
   thread_id: string | null;
   project_name: string;
   work_dir: string;
@@ -109,11 +127,13 @@ export interface SessionSummary {
   command_count?: number;
   web_search_count?: number;
   file_change_count?: number;
+  tool_count?: number;
   latest_dispatch_id?: string | null;
   latest_pid?: number | null;
   usage?: UsageAggregate | null;
   status: DispatchStatus;
   model: string;
+  resolved_model?: string | null;
   effort: string;
   sandbox: string;
   fast_mode?: boolean;
@@ -132,11 +152,13 @@ export interface ProjectGroup {
   pending_count: number;
   running_count: number;
   usage?: UsageAggregate | null;
+  usage_by_provider?: Partial<Record<DispatchProvider, UsageAggregate | null>>;
   sessions: SessionSummary[];
 }
 
 export interface PendingDispatchCard {
   dispatch_id: string;
+  provider?: DispatchProvider;
   session_key: string;
   resume_session_id: string | null;
   project_name: string;
@@ -149,6 +171,7 @@ export interface PendingDispatchCard {
   prompt: string;
   prompt_line_count: number;
   model: string;
+  resolved_model?: string | null;
   effort: EffortLevel;
   sandbox: SandboxMode;
   fast_mode?: boolean;
@@ -166,6 +189,18 @@ export interface CommandStep {
   exit_code: number | null;
   status: 'in_progress' | 'completed' | 'failed';
   duration_ms: number | null;
+}
+
+export interface ToolStep {
+  id: string;
+  kind: 'tool';
+  tool_name: string;
+  summary: string;
+  output: string;
+  output_truncated?: boolean;
+  status: 'in_progress' | 'completed' | 'failed';
+  duration_ms?: number | null;
+  error?: string | null;
 }
 
 export interface AgentNoteStep {
@@ -200,6 +235,7 @@ export interface ErrorStep {
 
 export type ExecutionStep =
   | CommandStep
+  | ToolStep
   | AgentNoteStep
   | WebSearchStep
   | FileChangeStep
@@ -215,6 +251,7 @@ export interface TokenUsage {
 
 export interface DispatchRound {
   dispatch_id: string;
+  provider?: DispatchProvider;
   round_number: number;
   status: DispatchStatus;
   created_at: string;
@@ -224,6 +261,7 @@ export interface DispatchRound {
   duration_seconds?: number | null;
   gemini_model: string;
   model: string;
+  resolved_model?: string | null;
   effort: string;
   sandbox: SandboxMode | string;
   fast_mode?: boolean;
@@ -242,6 +280,7 @@ export interface DispatchRound {
   command_count: number;
   web_search_count: number;
   file_change_count: number;
+  tool_count?: number;
   usage?: TokenUsage | null;
   final_reply: string;
   final_reply_truncated?: boolean;
@@ -250,11 +289,14 @@ export interface DispatchRound {
   exit_code?: number | null;
   reject_reason?: string | null;
   error_message?: string | null;
+  failure_reason?: string | null;
+  warnings?: string[];
   pid?: number | null;
 }
 
 export interface SessionDetail {
   session_key: string;
+  provider?: DispatchProvider;
   thread_id: string | null;
   project_name: string;
   work_dir: string;
@@ -263,6 +305,7 @@ export interface SessionDetail {
   source_conversation?: string | null;
   status: DispatchStatus;
   model: string;
+  resolved_model?: string | null;
   effort: string;
   sandbox: string;
   fast_mode?: boolean;
@@ -275,8 +318,12 @@ export interface MonitorListState {
   pending_dispatches: PendingDispatchCard[];
   projects: ProjectGroup[];
   available_models: ModelOption[];
+  available_models_by_provider?: Partial<Record<DispatchProvider, ModelOption[]>>;
+  providers?: ProviderInfo[];
   quota?: QuotaSnapshot | null;
+  quota_by_provider?: Partial<Record<DispatchProvider, QuotaSnapshot>>;
   usage_summary?: UsageSummary | null;
+  usage_summary_by_provider?: Partial<Record<DispatchProvider, UsageSummary>>;
   selected_session_key?: string | null;
   selected_dispatch_id?: string | null;
   total_sessions: number;
@@ -299,6 +346,7 @@ export interface Preferences {
 
 export interface ApprovePayload {
   dispatch_id: string;
+  provider?: DispatchProvider;
   model: string;
   effort: EffortLevel;
   sandbox: SandboxMode;
@@ -308,6 +356,7 @@ export interface ApprovePayload {
 
 export interface RejectPayload {
   dispatch_id: string;
+  provider?: DispatchProvider;
   reason: string;
   session_key?: string | null;
 }
@@ -320,7 +369,7 @@ export interface UiCallbacks {
   onToggleAutoFollow: (enabled: boolean) => void;
   onToggleTheme: () => void;
   onRefresh: () => void;
-  onRefreshQuota?: () => Promise<void>;
+  onRefreshQuota?: (provider?: DispatchProvider | 'all') => Promise<void>;
   onViewModeChange?: (mode: ViewMode) => void;
   onOpenFile: (filePath: string) => void;
   onOpenExternalLink: (url: string) => void;

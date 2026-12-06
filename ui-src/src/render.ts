@@ -2,6 +2,7 @@ import { ICONS } from './icons';
 import { escapeHtml, renderMarkdown } from './markdown';
 import type {
   CommandStep,
+  DispatchProvider,
   DispatchRound,
   EffortLevel,
   ExecutionStep,
@@ -17,11 +18,13 @@ import type {
   SessionSummary,
   SurfaceInfo,
   SurfaceMode,
+  ToolStep,
   UiCallbacks,
   ViewMode,
 } from './types';
 
 interface PendingDraft {
+  provider: DispatchProvider;
   model: string;
   effort: EffortLevel;
   sandbox: SandboxMode;
@@ -33,6 +36,42 @@ interface PendingDraft {
 type OverviewFilter = 'all' | 'running' | 'pending_approval' | 'completed';
 
 const DEFAULT_EFFORTS: EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const CLAUDE_EFFORTS: EffortLevel[] = ['low', 'medium', 'high'];
+const CLAUDE_FALLBACK_MODELS: ModelOption[] = [
+  {
+    slug: 'claude-opus-5-5',
+    display_name: 'Claude Opus 5.5',
+    description: 'Google 订阅 · 深度架构与高严谨审查',
+    default_effort: 'high',
+    efforts: CLAUDE_EFFORTS,
+    provider: 'claude_agy',
+  },
+  {
+    slug: 'claude-sonnet-5-5',
+    display_name: 'Claude Sonnet 5.5',
+    description: 'Google 订阅 · 高速日常代码审查与开发',
+    default_effort: 'high',
+    efforts: CLAUDE_EFFORTS,
+    provider: 'claude_agy',
+  },
+];
+
+function providerOf(obj?: { provider?: DispatchProvider } | null): DispatchProvider {
+  return obj?.provider === 'claude_agy' ? 'claude_agy' : 'codex';
+}
+
+function providerName(provider?: DispatchProvider | null): string {
+  return provider === 'claude_agy' ? 'Claude' : 'Codex';
+}
+
+function providerSubscription(provider?: DispatchProvider | null): string {
+  return provider === 'claude_agy' ? 'Google 订阅' : 'ChatGPT Pro';
+}
+
+function providerIcon(provider?: DispatchProvider | null, mini = false): string {
+  if (provider === 'claude_agy') return mini ? ICONS.claudeMini : ICONS.claude;
+  return mini ? ICONS.codexMini : ICONS.codex;
+}
 
 function cleanTitle(raw?: string | null): string {
   if (!raw) return '未命名派单';
@@ -75,7 +114,8 @@ function formatTokens(n: number): string {
   return String(n);
 }
 
-function formatResetCountdown(resetsAt?: number | null, expired?: boolean): string {
+function formatResetCountdown(resetsAt?: number | null, expired?: boolean, resetState?: string): string {
+  if (resetState === 'not_started') return '尚未开始计窗';
   if (expired) return '窗口已重置，待下次校准';
   if (!resetsAt) return '';
   const diffSec = Math.floor(resetsAt - Date.now() / 1000);
@@ -97,6 +137,7 @@ function quotaTone(remainingPct: number): 'healthy' | 'warn' | 'low' {
 function planLabel(plan?: string | null): string {
   if (!plan) return 'Codex';
   const low = plan.toLowerCase();
+  if (low === 'google_subscription') return 'Google 订阅';
   if (low === 'prolite') return 'ChatGPT ProLite';
   if (low === 'pro') return 'ChatGPT Pro';
   if (low === 'plus') return 'ChatGPT Plus';
@@ -107,8 +148,10 @@ function planLabel(plan?: string | null): string {
 function quotaSourceLabel(source: QuotaSnapshot['source']): string {
   switch (source) {
     case 'live_rpc':
+    case 'live_cli':
       return '实时校准';
     case 'cached_rpc':
+    case 'cached_cli':
       return '近期校准';
     case 'rollout_snapshot':
       return '本地快照';
@@ -211,7 +254,9 @@ export class MonitorView {
   private currentSession: SessionDetail | null = null;
   private selectedSessionKey: string | null = null;
   private quota: QuotaSnapshot | null = null;
+  private claudeQuota: QuotaSnapshot | null = null;
   private quotaLoading = false;
+  private claudeQuotaLoading = false;
   private viewMode: ViewMode = 'detail';
   private overviewFilter: OverviewFilter = 'all';
   private searchQuery = '';
@@ -398,13 +443,15 @@ export class MonitorView {
           if (this.viewMode !== 'overview') {
             this.setViewMode('overview', true);
           } else if (this.callbacks.onRefreshQuota) {
-            void this.callbacks.onRefreshQuota();
+            void this.callbacks.onRefreshQuota(this.claudeQuota?.available ? 'all' : undefined);
           }
           break;
         }
         case 'refresh-quota': {
-          if (this.callbacks.onRefreshQuota && !this.quotaLoading) {
-            void this.callbacks.onRefreshQuota();
+          const prov = target.dataset.provider as DispatchProvider | 'all' | undefined;
+          const isBusy = prov === 'claude_agy' ? this.claudeQuotaLoading : this.quotaLoading;
+          if (this.callbacks.onRefreshQuota && !isBusy) {
+            void this.callbacks.onRefreshQuota(prov);
           }
           break;
         }
@@ -536,7 +583,11 @@ export class MonitorView {
       if (!draft) return;
       if (field === 'model') {
         draft.model = el.value;
-        const mMeta = this.listState?.available_models?.find((m) => m.slug === el.value);
+        const pool =
+          draft.provider === 'claude_agy'
+            ? (this.listState?.available_models_by_provider?.claude_agy ?? CLAUDE_FALLBACK_MODELS)
+            : (this.listState?.available_models_by_provider?.codex ?? this.listState?.available_models ?? []);
+        const mMeta = pool.find((m) => m.slug === el.value);
         if (mMeta?.efforts?.length && !mMeta.efforts.includes(draft.effort)) {
           draft.effort = mMeta.default_effort || mMeta.efforts[0];
         }
@@ -572,10 +623,11 @@ export class MonitorView {
     try {
       await this.callbacks.onApprove({
         dispatch_id: dispatchId,
+        provider: draft.provider,
         model: draft.model,
         effort: draft.effort,
         sandbox: draft.sandbox,
-        fast_mode: draft.fast_mode,
+        fast_mode: draft.provider === 'claude_agy' ? false : draft.fast_mode,
         session_key: sessionKey,
       });
     } finally {
@@ -592,7 +644,12 @@ export class MonitorView {
     this.busyDispatches.add(dispatchId);
     this.renderMain(false);
     try {
-      await this.callbacks.onReject({ dispatch_id: dispatchId, reason, session_key: sessionKey });
+      await this.callbacks.onReject({
+        dispatch_id: dispatchId,
+        provider: draft?.provider ?? providerOf(this.currentSession),
+        reason,
+        session_key: sessionKey,
+      });
     } finally {
       this.busyDispatches.delete(dispatchId);
       this.renderMain(false);
@@ -632,9 +689,28 @@ export class MonitorView {
     if (this.viewMode === 'overview') this.renderMain(false);
   }
 
+  public setProviderQuota(provider: DispatchProvider, quota: QuotaSnapshot | null): void {
+    if (provider === 'claude_agy') {
+      this.claudeQuota = quota;
+      this.renderQuotaMini();
+      if (this.viewMode === 'overview') this.renderMain(false);
+    } else {
+      this.setQuota(quota);
+    }
+  }
+
   public setQuotaLoading(loading: boolean): void {
     this.quotaLoading = loading;
     if (this.viewMode === 'overview') this.renderMain(false);
+  }
+
+  public setProviderQuotaLoading(provider: DispatchProvider, loading: boolean): void {
+    if (provider === 'claude_agy') {
+      this.claudeQuotaLoading = loading;
+      if (this.viewMode === 'overview') this.renderMain(false);
+    } else {
+      this.setQuotaLoading(loading);
+    }
   }
 
   public setTheme(theme: 'light' | 'dark'): void {
@@ -712,8 +788,11 @@ export class MonitorView {
     this.selectedSessionKey = selectedSessionKey;
     if (state.quota !== undefined) {
       this.quota = state.quota;
-      this.renderQuotaMini();
     }
+    if (state.quota_by_provider?.claude_agy !== undefined) {
+      this.claudeQuota = state.quota_by_provider.claude_agy ?? null;
+    }
+    this.renderQuotaMini();
     this.renderSidebar();
     if (this.viewMode === 'overview') {
       this.renderHeader();
@@ -728,11 +807,16 @@ export class MonitorView {
       for (const round of session.rounds) {
         if (round.status !== 'pending_approval') this.drafts.delete(round.dispatch_id);
         if (round.status === 'pending_approval' && !this.drafts.has(round.dispatch_id)) {
+          const prov = providerOf(round);
+          const rawEffort = (round.effort as EffortLevel) || 'high';
+          const safeEffort =
+            prov === 'claude_agy' && !CLAUDE_EFFORTS.includes(rawEffort) ? 'high' : rawEffort;
           this.drafts.set(round.dispatch_id, {
-            model: round.model || 'gpt-6-astra',
-            effort: (round.effort as EffortLevel) || 'high',
+            provider: prov,
+            model: round.model || (prov === 'claude_agy' ? 'claude-opus-5-5' : 'gpt-6-astra'),
+            effort: safeEffort,
             sandbox: round.sandbox === 'workspace-write' ? 'workspace-write' : 'read-only',
-            fast_mode: Boolean(round.fast_mode),
+            fast_mode: prov === 'codex' && Boolean(round.fast_mode),
             showReject: false,
             rejectReason: '',
           });
@@ -748,20 +832,35 @@ export class MonitorView {
   private renderQuotaMini(): void {
     const q = this.quota;
     const win = q?.primary || q?.secondary;
-    if (!q || !q.available || !win) {
+    const cq = this.claudeQuota;
+    const cwin = cq?.secondary || cq?.primary;
+    const hasCodex = Boolean(q && q.available && win);
+    const hasClaude = Boolean(cq && cq.available && cwin);
+    if (!hasCodex && !hasClaude) {
       this.quotaMiniBtnEl.hidden = true;
       return;
     }
-    const rem = Math.max(0, Math.min(100, Math.round(win.remaining_percent)));
-    const tone = quotaTone(rem);
-    const resetText = formatResetCountdown(win.resets_at, win.reset_expired);
-    const src = quotaSourceLabel(q.source);
+    const parts: string[] = [];
+    const tips: string[] = [];
+    if (hasCodex && q && win) {
+      const rem = Math.max(0, Math.min(100, Math.round(win.remaining_percent)));
+      const tone = quotaTone(rem);
+      const resetText = formatResetCountdown(win.resets_at, win.reset_expired, win.reset_state);
+      const src = quotaSourceLabel(q.source);
+      tips.push(`${planLabel(q.plan_type)} · ${win.label} 剩余 ${rem}%（${resetText || src}）`);
+      parts.push(`<span class="cm-quota-mini-dot ${tone}"></span><span>Codex 剩余 ${rem}%</span>`);
+    }
+    if (hasClaude && cq && cwin) {
+      const rem = Math.max(0, Math.min(100, Math.round(cwin.remaining_percent)));
+      const tone = quotaTone(rem);
+      const resetText = formatResetCountdown(cwin.resets_at, cwin.reset_expired, cwin.reset_state);
+      tips.push(`Google 订阅 Claude · ${cwin.label} 剩余 ${rem}%（${resetText || quotaSourceLabel(cq.source)}）`);
+      if (parts.length > 0) parts.push(`<span class="cm-quota-mini-sep">|</span>`);
+      parts.push(`<span class="cm-quota-mini-dot ${tone}"></span><span>Claude ${rem}%</span>`);
+    }
     this.quotaMiniBtnEl.hidden = false;
-    this.quotaMiniBtnEl.title = `${planLabel(q.plan_type)} · ${win.label} 剩余 ${rem}%（${resetText || src}）`;
-    this.quotaMiniBtnEl.innerHTML = `
-      <span class="cm-quota-mini-dot ${tone}"></span>
-      <span>Codex 剩余 ${rem}%</span>
-    `;
+    this.quotaMiniBtnEl.title = tips.join(' | ');
+    this.quotaMiniBtnEl.innerHTML = parts.join('');
   }
 
   private renderSidebar(): void {
@@ -848,7 +947,7 @@ export class MonitorView {
                             <span class="cm-dot ${escapeHtml(s.status)}" title="${escapeHtml(statusLabel(s.status))}"></span>
                           </div>
                           <div class="cm-session-row2">
-                            <span class="cm-session-flow-icon">${ICONS.antigravityMini}${ICONS.arrowRight}${ICONS.codexMini}</span>
+                            <span class="cm-session-flow-icon">${ICONS.antigravityMini}${ICONS.arrowRight}${providerIcon(providerOf(s), true)}</span>
                             <span>${escapeHtml(s.model)}</span>
                             <span>·</span>
                             <span>${s.round_count}轮</span>
@@ -903,8 +1002,9 @@ export class MonitorView {
     const count = this.listState?.projects
       .flatMap((p) => p.sessions)
       .find((row) => row.session_key === s.session_key)?.round_count;
+    const prov = providerOf(s);
     const metaParts = [
-      s.source_conversation ? `对话：${s.source_conversation}` : 'Antigravity → Codex',
+      s.source_conversation ? `对话：${s.source_conversation}` : `Antigravity → ${providerName(prov)}`,
       s.model,
       s.effort,
       sandboxLabel(s.sandbox) + '沙箱',
@@ -917,7 +1017,7 @@ export class MonitorView {
       quickBtns.push(`
         <button class="cm-icon-btn" type="button" data-action="copy"
           data-copy-text="${escapeHtml(s.thread_id)}" data-copy-label="Session ID"
-          title="复制 Codex Session ID: ${escapeHtml(s.thread_id)}">
+          title="复制 ${providerName(prov)} Session ID: ${escapeHtml(s.thread_id)}">
           ${ICONS.copy}
         </button>
       `);
@@ -941,7 +1041,7 @@ export class MonitorView {
     const rem = Math.max(0, Math.min(100, Math.round(win.remaining_percent)));
     const used = Math.max(0, Math.min(100, Math.round(win.used_percent)));
     const tone = quotaTone(rem);
-    const resetText = formatResetCountdown(win.resets_at, win.reset_expired);
+    const resetText = formatResetCountdown(win.resets_at, win.reset_expired, win.reset_state);
     return `
       <div class="cm-quota-win">
         <div class="cm-quota-win-head">
@@ -992,6 +1092,60 @@ export class MonitorView {
           </div>`
         : '';
 
+    const claudeQ = this.claudeQuota ?? st?.quota_by_provider?.claude_agy ?? null;
+    const claudeProviderMeta = st?.providers?.find((p) => p.id === 'claude_agy');
+    const allSessionsForQuota: SessionSummary[] = (st?.projects || []).flatMap((p) => p.sessions);
+    const hasClaudeSessions = allSessionsForQuota.some((s) => providerOf(s) === 'claude_agy');
+    const showClaudeQuota = Boolean(
+      claudeQ?.available || hasClaudeSessions || claudeProviderMeta?.available,
+    );
+    const claudeWindows: QuotaWindow[] = [];
+    if (claudeQ?.primary) claudeWindows.push(claudeQ.primary);
+    if (claudeQ?.secondary) claudeWindows.push(claudeQ.secondary);
+    const claudeUpdatedClock = formatClockTime(claudeQ?.captured_at);
+    const claudeUsageSummary = st?.usage_summary_by_provider?.claude_agy;
+    const claudeWinUsage = claudeUsageSummary?.current_window;
+    const claudeEst = claudeUsageSummary?.estimate;
+    const claudeEstimateHtml = claudeEst
+      ? `<div class="cm-quota-estimate">
+          <div class="cm-quota-est-main">
+            <span>按本周期均值粗估：剩余 <strong>${Math.round(claudeEst.basis_remaining_percent)}%</strong> ≈ <strong>约 ${formatTokens(claudeEst.estimated_remaining_total_tokens)}</strong> 总 Token</span>
+            <span class="cm-quota-est-sub">（约 ${formatTokens(claudeEst.estimated_remaining_output_tokens)} 输出 · 约 ${claudeEst.estimated_remaining_runs} 次同类派单）</span>
+          </div>
+          <div class="cm-quota-est-note">${escapeHtml(claudeEst.caveat)}</div>
+        </div>`
+      : claudeWinUsage
+        ? `<div class="cm-quota-estimate">
+            <div class="cm-quota-est-main">
+              <span>本周期 Claude 派单已消耗 <strong>${formatTokens(claudeWinUsage.total_tokens)}</strong> Token（缓存命中 ${Math.round(claudeWinUsage.cache_hit_rate)}% · 输出 ${formatTokens(claudeWinUsage.output_tokens)}）</span>
+            </div>
+          </div>`
+        : '';
+
+    const claudeQuotaBlock = showClaudeQuota
+      ? `<div class="cm-quota-divider"></div>
+         <div class="cm-quota-sub-head">
+           <div class="cm-quota-title-row">
+             ${ICONS.claudeMini}
+             <span class="cm-quota-title">Claude 剩余额度</span>
+             <span class="cm-engine-pill claude">Google 订阅</span>
+           </div>
+           <div class="cm-quota-meta-row">
+             <span>${claudeQ ? escapeHtml(quotaSourceLabel(claudeQ.source)) : '未校准'}${claudeUpdatedClock ? ` · ${escapeHtml(claudeUpdatedClock)}` : ''}${claudeQ?.stale ? ' · 待刷新' : ''}</span>
+             <button type="button" class="cm-btn cm-btn-ghost ${this.claudeQuotaLoading ? 'spinning' : ''}"
+               data-action="refresh-quota" data-provider="claude_agy" ${this.claudeQuotaLoading ? 'disabled' : ''}>
+               ${ICONS.refresh}<span>${this.claudeQuotaLoading ? '校准中...' : '刷新 Claude'}</span>
+             </button>
+           </div>
+         </div>
+         ${
+           claudeQ && claudeQ.available && claudeWindows.length > 0
+             ? `<div class="cm-quota-windows">${claudeWindows.map((w) => this.renderQuotaWindow(w)).join('')}</div>`
+             : `<div class="cm-approval-context">${escapeHtml(claudeQ?.error || '点击右侧「刷新 Claude」可免 Token 获取 Google 订阅 Claude 剩余额度。')}</div>`
+         }
+         ${claudeEstimateHtml}`
+      : '';
+
     const quotaCardHtml = `
       <section class="cm-quota-card" aria-label="Codex 剩余额度">
         <div class="cm-quota-card-head">
@@ -1015,6 +1169,7 @@ export class MonitorView {
             : `<div class="cm-approval-context">${escapeHtml(q?.error || '尚未读取到本地额度快照，点击右上角「刷新额度」可免 Token 实时校准。')}</div>`
         }
         ${estimateHtml}
+        ${claudeQuotaBlock}
       </section>
     `;
 
@@ -1091,11 +1246,16 @@ export class MonitorView {
         ? `<div class="cm-overview-grid">${filtered.map((s) => this.renderOverviewTaskCard(s)).join('')}</div>`
         : `<div class="cm-empty" style="min-height:200px"><div class="cm-empty-desc">当前筛选条件下没有 Gemini 派单任务</div></div>`;
 
+    const projectTotalTokens = (p: MonitorListState['projects'][number]): number =>
+      (p.usage_by_provider?.codex?.total_tokens ?? p.usage?.total_tokens ?? 0) +
+      (p.usage_by_provider?.claude_agy?.total_tokens ?? 0);
+
     const projectsWithUsage = (st?.projects || [])
-      .filter((p) => p.usage && p.usage.total_tokens > 0)
-      .sort((a, b) => (b.usage?.total_tokens ?? 0) - (a.usage?.total_tokens ?? 0));
-    const totalAllTokens = projectsWithUsage.reduce((acc, p) => acc + (p.usage?.total_tokens ?? 0), 0);
+      .filter((p) => projectTotalTokens(p) > 0)
+      .sort((a, b) => projectTotalTokens(b) - projectTotalTokens(a));
+    const totalAllTokens = projectsWithUsage.reduce((acc, p) => acc + projectTotalTokens(p), 0);
     const allTime = usageSummary?.all_time;
+    const claudeAllTime = claudeUsageSummary?.all_time;
 
     const projectUsageCardHtml =
       projectsWithUsage.length > 0
@@ -1105,24 +1265,39 @@ export class MonitorView {
                 ${ICONS.folder}
                 <span class="cm-quota-title">按项目 Token 与缓存消耗</span>
               </div>
-              ${
+              <span class="cm-project-usage-total">${[
                 allTime
-                  ? `<span class="cm-project-usage-total">累计 ${formatTokens(allTime.total_tokens)} Token · 平均缓存命中 ${Math.round(allTime.cache_hit_rate)}% · 输出 ${formatTokens(allTime.output_tokens)}</span>`
-                  : ''
-              }
+                  ? `Codex ${formatTokens(allTime.total_tokens)}（缓存 ${Math.round(allTime.cache_hit_rate)}% · 输出 ${formatTokens(allTime.output_tokens)}）`
+                  : '',
+                claudeAllTime
+                  ? `Claude ${formatTokens(claudeAllTime.total_tokens)}（缓存 ${Math.round(claudeAllTime.cache_hit_rate)}% · 输出 ${formatTokens(claudeAllTime.output_tokens)}）`
+                  : '',
+              ]
+                .filter(Boolean)
+                .join(' ｜ ')}</span>
             </div>
             <div class="cm-project-usage-rows">
               ${projectsWithUsage
                 .map((p) => {
-                  const u = p.usage!;
-                  const share = totalAllTokens > 0 ? Math.max(4, Math.round((u.total_tokens / totalAllTokens) * 100)) : 0;
+                  const cu = p.usage_by_provider?.codex ?? p.usage ?? null;
+                  const au = p.usage_by_provider?.claude_agy ?? null;
+                  const combinedTokens = projectTotalTokens(p);
+                  const totalRounds = (cu?.round_count ?? 0) + (au?.round_count ?? 0);
+                  const share = totalAllTokens > 0 ? Math.max(4, Math.round((combinedTokens / totalAllTokens) * 100)) : 0;
+                  const detailParts: string[] = [];
+                  if (cu && cu.total_tokens > 0) {
+                    detailParts.push(`Codex ${formatTokens(cu.total_tokens)}（缓存 ${Math.round(cu.cache_hit_rate)}%）`);
+                  }
+                  if (au && au.total_tokens > 0) {
+                    detailParts.push(`Claude ${formatTokens(au.total_tokens)}（缓存 ${Math.round(au.cache_hit_rate)}%）`);
+                  }
                   return `
                     <div class="cm-project-usage-row">
                       <div class="cm-project-usage-top">
-                        <span class="cm-project-usage-name">${escapeHtml(p.project_name)} <span class="cm-project-usage-rounds">(${u.round_count}轮)</span></span>
+                        <span class="cm-project-usage-name">${escapeHtml(p.project_name)} <span class="cm-project-usage-rounds">(${totalRounds}轮)</span></span>
                         <span class="cm-project-usage-nums">
-                          <strong>${formatTokens(u.total_tokens)}</strong>
-                          <span>· 缓存 ${Math.round(u.cache_hit_rate)}% · 输出 ${formatTokens(u.output_tokens)}</span>
+                          <strong>${formatTokens(combinedTokens)}</strong>
+                          <span>· ${detailParts.join(' · ')}</span>
                         </span>
                       </div>
                       <div class="cm-project-usage-track">
@@ -1197,6 +1372,7 @@ export class MonitorView {
 
         <div class="cm-task-foot">
           <div class="cm-task-meta">
+            ${providerOf(s) === 'claude_agy' ? `<span class="cm-engine-pill claude">${ICONS.claudeMini}<span>Claude</span></span>` : ''}
             <span>${escapeHtml(s.model)} · ${escapeHtml(s.effort)}</span>
             <span class="cm-sandbox-pill ${s.sandbox === 'workspace-write' ? 'workspace-write' : 'read-only'}">${escapeHtml(sandboxLabel(s.sandbox))}</span>
             ${stats.length ? `<span>· ${escapeHtml(stats.join(' · '))}</span>` : ''}
@@ -1351,13 +1527,14 @@ export class MonitorView {
     const expandedTech = this.expandedTechPrompts.has(round.dispatch_id);
     const lineCount = Number.isFinite(Number(round.prompt_line_count)) ? Math.max(0, Math.trunc(Number(round.prompt_line_count))) : 0;
     const isLongPrompt = lineCount > 7 || round.prompt.length > 360;
+    const targetName = providerName(providerOf(round));
 
     // When a plain-language summary is shown above, keep the dense technical prompt tucked into a crisp collapsible drawer
     if (hasHumanSummary) {
       return `
         <div class="cm-tech-prompt-drawer">
           <button type="button" class="cm-tech-prompt-toggle" data-action="toggle-tech-prompt" data-dispatch-id="${escapeHtml(round.dispatch_id)}">
-            <span>发给 Codex 的技术指令（共 ${lineCount} 行）</span>
+            <span>发给 ${targetName} 的技术指令（共 ${lineCount} 行）</span>
             <span>${expandedTech ? ICONS.chevronDown : ICONS.chevronRight}</span>
           </button>
           ${
@@ -1375,7 +1552,7 @@ export class MonitorView {
     return `
       <div class="cm-approval-prompt-box">
         <div class="cm-approval-prompt-label">
-          <span>发给 Codex 的派单指令</span>
+          <span>发给 ${targetName} 的派单指令</span>
           <span>${lineCount} 行</span>
         </div>
         <div class="cm-prompt-preview ${isLongPrompt && !expandedPrompt ? 'collapsed' : ''}">${escapeHtml(round.prompt || '(历史派单正文未记录)')}</div>
@@ -1392,23 +1569,31 @@ export class MonitorView {
   }
 
   private renderPendingApprovalRound(round: DispatchRound): string {
+    const prov = providerOf(round);
+    const isClaude = prov === 'claude_agy';
+    const targetName = providerName(prov);
     const draft = this.drafts.get(round.dispatch_id) ?? {
-      model: round.model || 'gpt-6-astra',
-      effort: (round.effort as EffortLevel) || 'high',
+      provider: prov,
+      model: round.model || (isClaude ? 'claude-opus-5-5' : 'gpt-6-astra'),
+      effort: ((round.effort as EffortLevel) || 'high'),
       sandbox: round.sandbox === 'workspace-write' ? 'workspace-write' : 'read-only',
-      fast_mode: Boolean(round.fast_mode),
+      fast_mode: !isClaude && Boolean(round.fast_mode),
       showReject: false,
       rejectReason: '',
     };
     const busy = this.busyDispatches.has(round.dispatch_id);
-    const models: ModelOption[] = this.listState?.available_models?.length
-      ? this.listState.available_models
-      : [
-          { slug: 'gpt-6.2-astra', display_name: 'GPT-6.2-Astra', description: '', efforts: DEFAULT_EFFORTS },
-          { slug: 'gpt-6.2-sol', display_name: 'GPT-6.2-Sol', description: '', efforts: DEFAULT_EFFORTS },
-          { slug: 'gpt-6-astra', display_name: 'GPT-6-Astra', description: '', efforts: DEFAULT_EFFORTS },
-          { slug: 'gpt-6-luna', display_name: 'GPT-6-Luna', description: '', efforts: DEFAULT_EFFORTS },
-        ];
+    const models: ModelOption[] = isClaude
+      ? (this.listState?.available_models_by_provider?.claude_agy?.length
+          ? this.listState.available_models_by_provider.claude_agy
+          : CLAUDE_FALLBACK_MODELS)
+      : (this.listState?.available_models?.length
+          ? this.listState.available_models
+          : [
+              { slug: 'gpt-6.2-astra', display_name: 'GPT-6.2-Astra', description: '', efforts: DEFAULT_EFFORTS, provider: 'codex' },
+              { slug: 'gpt-6.2-sol', display_name: 'GPT-6.2-Sol', description: '', efforts: DEFAULT_EFFORTS, provider: 'codex' },
+              { slug: 'gpt-6-astra', display_name: 'GPT-6-Astra', description: '', efforts: DEFAULT_EFFORTS, provider: 'codex' },
+              { slug: 'gpt-6-luna', display_name: 'GPT-6-Luna', description: '', efforts: DEFAULT_EFFORTS, provider: 'codex' },
+            ]);
 
     const hasDraftModel = models.some((m) => m.slug === draft.model);
     const modelOptionsHtml = [
@@ -1417,12 +1602,14 @@ export class MonitorView {
         : []),
       ...models.map(
         (m) =>
-          `<option value="${escapeHtml(m.slug)}" ${m.slug === draft.model ? 'selected' : ''}>${escapeHtml(m.slug)}</option>`,
+          `<option value="${escapeHtml(m.slug)}" ${m.slug === draft.model ? 'selected' : ''}>${escapeHtml(isClaude ? `${m.display_name} (${m.slug})` : m.slug)}</option>`,
       ),
     ].join('');
 
     const activeModelMeta = models.find((m) => m.slug === draft.model);
-    const supported = activeModelMeta?.efforts?.length ? activeModelMeta.efforts : DEFAULT_EFFORTS;
+    const supported = isClaude
+      ? (activeModelMeta?.efforts?.length ? activeModelMeta.efforts : CLAUDE_EFFORTS)
+      : (activeModelMeta?.efforts?.length ? activeModelMeta.efforts : DEFAULT_EFFORTS);
     const effortChoices = supported.includes(draft.effort) ? supported : [draft.effort, ...supported];
     const effortOptionsHtml = effortChoices
       .map(
@@ -1444,15 +1631,25 @@ export class MonitorView {
       )
       .join('');
 
+    const sandboxPillText = isClaude
+      ? isWrite
+        ? 'workspace-write（允许改文件 · 禁命令/外网）'
+        : 'read-only（安全只读 · 禁写/命令/外网）'
+      : isWrite
+        ? 'workspace-write（允许改文件）'
+        : 'read-only（安全只读）';
+
     return `
       <div class="cm-round">
-        <article class="cm-approval-card" data-dispatch-id="${escapeHtml(round.dispatch_id)}">
+        <article class="cm-approval-card" data-dispatch-id="${escapeHtml(round.dispatch_id)}" data-provider="${escapeHtml(prov)}">
           <div class="cm-approval-head">
             <span class="cm-approval-badge">
               <span class="cm-dot pending_approval"></span>
               <span>等待你审批 · 第 ${round.round_number} 轮派单</span>
             </span>
             <div class="cm-approval-head-meta">
+              <span class="cm-engine-pill ${isClaude ? 'claude' : 'codex'}">${providerIcon(prov, true)}<span>${targetName} · ${providerSubscription(prov)}</span></span>
+              <span>·</span>
               <span>${escapeHtml(formatShortTime(round.created_at))}</span>
               <span>·</span>
               <span>${escapeHtml(round.gemini_model || 'Antigravity')}</span>
@@ -1461,15 +1658,15 @@ export class MonitorView {
           </div>
 
           <div class="cm-approval-body">
-            <div class="cm-approval-objective">${escapeHtml(cleanTitle(round.objective || 'Codex 专家协作派单'))}</div>
+            <div class="cm-approval-objective">${escapeHtml(cleanTitle(round.objective || `${targetName} 专家协作派单`))}</div>
             ${summaryHtml}
 
             <div class="cm-meta-chips">
               <span class="cm-sandbox-pill ${isWrite ? 'workspace-write' : 'read-only'}">
                 ${isWrite ? ICONS.shieldWarn : ICONS.shieldLock}
-                <span>${isWrite ? 'workspace-write（允许改文件）' : 'read-only（安全只读）'}</span>
+                <span>${sandboxPillText}</span>
               </span>
-              ${draft.fast_mode ? `<span class="cm-fast-pill">${ICONS.bolt}<span>Fast Mode</span></span>` : ''}
+              ${!isClaude && draft.fast_mode ? `<span class="cm-fast-pill">${ICONS.bolt}<span>Fast Mode</span></span>` : ''}
               <span class="cm-chip cm-chip-mono" title="${escapeHtml(round.work_dir)}">
                 ${ICONS.folder}<span>${escapeHtml(round.work_dir)}</span>
               </span>
@@ -1478,7 +1675,7 @@ export class MonitorView {
 
             <div class="cm-approval-controls">
               <label class="cm-control-field">
-                <span class="cm-control-label">Codex 模型</span>
+                <span class="cm-control-label">${targetName} 模型</span>
                 <select class="cm-select" data-draft-id="${escapeHtml(round.dispatch_id)}" data-draft-field="model" ${busy ? 'disabled' : ''}>
                   ${modelOptionsHtml}
                 </select>
@@ -1496,18 +1693,22 @@ export class MonitorView {
                   <option value="workspace-write" ${isWrite ? 'selected' : ''}>可写 (workspace-write)</option>
                 </select>
               </label>
-              <label class="cm-control-field">
-                <span class="cm-control-label">速度通道</span>
-                <select class="cm-select" data-draft-id="${escapeHtml(round.dispatch_id)}" data-draft-field="fastMode" ${busy ? 'disabled' : ''}>
-                  <option value="off" ${!draft.fast_mode ? 'selected' : ''}>标准速度 (Standard)</option>
-                  <option value="on" ${draft.fast_mode ? 'selected' : ''}>⚡ Fast Mode (极速)</option>
-                </select>
-              </label>
+              ${
+                !isClaude
+                  ? `<label class="cm-control-field">
+                      <span class="cm-control-label">速度通道</span>
+                      <select class="cm-select" data-draft-id="${escapeHtml(round.dispatch_id)}" data-draft-field="fastMode" ${busy ? 'disabled' : ''}>
+                        <option value="off" ${!draft.fast_mode ? 'selected' : ''}>标准速度 (Standard)</option>
+                        <option value="on" ${draft.fast_mode ? 'selected' : ''}>⚡ Fast Mode (极速)</option>
+                      </select>
+                    </label>`
+                  : ''
+              }
             </div>
 
             ${
               isWrite
-                ? `<div class="cm-write-warning"><span class="cm-write-warning-icon">${ICONS.shieldWarn}</span><span>注意：当前已选择 <strong>workspace-write</strong>，批准后 Codex 将被允许修改该工作目录内的文件。</span></div>`
+                ? `<div class="cm-write-warning"><span class="cm-write-warning-icon">${ICONS.shieldWarn}</span><span>注意：当前已选择 <strong>workspace-write</strong>，批准后 ${targetName} 将被允许修改该工作目录内的文件${isClaude ? '（终端命令、外网与 MCP 仍保持硬禁用）' : ''}。</span></div>`
                 : ''
             }
 
@@ -1531,9 +1732,9 @@ export class MonitorView {
           <div class="cm-approval-actions">
             <span class="cm-approval-hint">${
               !this.canNotifyConversation
-                ? '全局视图模式 · 批准后后台启动 Codex（原对话有后台监听会自动唤醒，否则可复制回执）'
+                ? `全局视图模式 · 批准后后台启动 ${targetName}（原对话有后台监听会自动唤醒，否则可复制回执）`
                 : this.surface === 'pane' && !this.boundDispatchId && !this.boundSessionKey
-                  ? '通用面板模式 · 批准后后台启动 Codex（可点击复制回执发回对应对话）'
+                  ? `通用面板模式 · 批准后后台启动 ${targetName}（可点击复制回执发回对应对话）`
                   : this.surface === 'pane' &&
                       ((this.boundDispatchId && round.dispatch_id !== this.boundDispatchId) ||
                         (!this.boundDispatchId &&
@@ -1552,7 +1753,7 @@ export class MonitorView {
               <button type="button" class="cm-btn cm-btn-approve"
                 data-action="approve-dispatch"
                 data-dispatch-id="${escapeHtml(round.dispatch_id)}" ${busy ? 'disabled' : ''}>
-                ${ICONS.check}<span>${busy ? '正在启动 Codex...' : '同意并派发给 Codex'}</span>
+                ${ICONS.check}<span>${busy ? `正在启动 ${targetName}...` : `同意并派发给 ${targetName}`}</span>
               </button>
             </div>
           </div>
@@ -1562,6 +1763,9 @@ export class MonitorView {
   }
 
   private renderDispatchedRound(round: DispatchRound): string {
+    const prov = providerOf(round);
+    const isClaude = prov === 'claude_agy';
+    const targetName = providerName(prov);
     const execExpanded = this.expandedExecs.has(round.dispatch_id);
     const busy = this.busyDispatches.has(round.dispatch_id);
     const summaryHtml = this.renderHumanSummaryBlock(round);
@@ -1592,7 +1796,7 @@ export class MonitorView {
           ${dispatchBubble}
           <div class="cm-status-note rejected">
             ${ICONS.x}
-            <span>你已拒绝此派单${round.reject_reason ? `：${escapeHtml(round.reject_reason)}` : '，未向 Codex 发送请求。'}</span>
+            <span>你已拒绝此派单${round.reject_reason ? `：${escapeHtml(round.reject_reason)}` : `，未向 ${targetName} 发送请求。`}</span>
           </div>
         </div>
       `;
@@ -1600,6 +1804,7 @@ export class MonitorView {
 
     const summaryStats: string[] = [];
     if (round.command_count > 0) summaryStats.push(`${round.command_count} 条命令`);
+    if ((round.tool_count ?? 0) > 0) summaryStats.push(`${round.tool_count} 次工具`);
     if (round.web_search_count > 0) summaryStats.push(`${round.web_search_count} 次检索`);
     if (round.file_change_count > 0) summaryStats.push(`${round.file_change_count} 个文件`);
     const dur = formatDuration(round.duration_seconds);
@@ -1626,18 +1831,29 @@ export class MonitorView {
       .map((step, idx) => this.renderStep(round.dispatch_id, step, idx))
       .join('');
 
-    const hasSteps = (round.steps && round.steps.length > 0) || round.status === 'running' || !!round.error_message;
+    const warningsList = round.warnings || [];
+    const warningsHtml =
+      warningsList.length > 0
+        ? `<div class="cm-warning-banner">${warningsList.map((w) => escapeHtml(w)).join('<br/>')}</div>`
+        : '';
+
+    const hasSteps =
+      (round.steps && round.steps.length > 0) ||
+      round.status === 'running' ||
+      !!round.error_message ||
+      warningsList.length > 0;
 
     return `
-      <div class="cm-round" data-dispatch-id="${escapeHtml(round.dispatch_id)}">
+      <div class="cm-round" data-dispatch-id="${escapeHtml(round.dispatch_id)}" data-provider="${escapeHtml(prov)}">
         ${dispatchBubble}
         <div class="cm-codex-wrap">
           <div class="cm-codex-head">
             <div class="cm-codex-sender">
-              ${ICONS.codex}
-              <span>Codex</span>
+              ${providerIcon(prov)}
+              <span>${targetName}</span>
               <span class="cm-codex-sub">${escapeHtml(round.model)} · ${escapeHtml(round.effort)}</span>
-              ${round.fast_mode ? `<span class="cm-fast-pill">${ICONS.bolt}<span>Fast</span></span>` : ''}
+              ${!isClaude && round.fast_mode ? `<span class="cm-fast-pill">${ICONS.bolt}<span>Fast</span></span>` : ''}
+              ${isClaude ? `<span class="cm-engine-pill claude">Google 订阅</span>` : ''}
               <span class="cm-sandbox-pill ${round.sandbox === 'workspace-write' ? 'workspace-write' : 'read-only'}">
                 ${escapeHtml(sandboxLabel(round.sandbox))}
               </span>
@@ -1667,11 +1883,12 @@ export class MonitorView {
                   ${
                     execExpanded
                       ? `<div class="cm-exec-body">
-                          ${stepsHtml || `<div class="cm-step-note">Codex 已启动，正在等待首条输出事件...</div>`}
+                          ${stepsHtml || `<div class="cm-step-note">${targetName} 已启动，正在等待首条输出事件...</div>`}
+                          ${warningsHtml}
                           ${round.error_message ? `<div class="cm-error-banner">${escapeHtml(round.error_message)}</div>` : ''}
                         </div>`
-                      : round.error_message
-                        ? `<div class="cm-exec-body"><div class="cm-error-banner">${escapeHtml(round.error_message)}</div></div>`
+                      : round.error_message || warningsHtml
+                        ? `<div class="cm-exec-body">${warningsHtml}${round.error_message ? `<div class="cm-error-banner">${escapeHtml(round.error_message)}</div>` : ''}</div>`
                         : ''
                   }
                 </div>`
@@ -1687,7 +1904,7 @@ export class MonitorView {
                     <button type="button" class="cm-reply-head cm-reply-toggle" data-action="toggle-reply"
                       data-dispatch-id="${escapeHtml(round.dispatch_id)}" aria-expanded="${replyExpanded ? 'true' : 'false'}">
                       <span class="cm-reply-head-left">
-                        ${ICONS.codexMini}<span>Codex 最终回复（原文）</span>
+                        ${providerIcon(prov, true)}<span>${targetName} 最终回复（原文）</span>
                         <span class="cm-reply-meta">${replyLines} 行${round.final_reply_truncated ? ' · 预览' : ''}</span>
                       </span>
                       <span class="cm-reply-head-right">
@@ -1719,7 +1936,7 @@ export class MonitorView {
                             : ''
                         }
                         <button type="button" class="cm-btn cm-btn-ghost" data-action="copy"
-                          data-copy-text="${escapeHtml(round.final_reply)}" data-copy-label="${round.final_reply_truncated ? 'Codex 回复预览' : 'Codex 回复'}">
+                          data-copy-text="${escapeHtml(round.final_reply)}" data-copy-label="${round.final_reply_truncated ? `${targetName} 回复预览` : `${targetName} 回复`}">
                           ${ICONS.copy}<span>${round.final_reply_truncated ? '复制预览' : '复制回复'}</span>
                         </button>
                       </div>
@@ -1740,6 +1957,10 @@ export class MonitorView {
 
     if (step.kind === 'command') {
       return this.renderCommandStep(dispatchId, step, idx);
+    }
+
+    if (step.kind === 'tool') {
+      return this.renderToolStep(dispatchId, step, idx);
     }
 
     if (step.kind === 'web_search') {
@@ -1774,6 +1995,33 @@ export class MonitorView {
     }
 
     return '';
+  }
+
+  private renderToolStep(dispatchId: string, step: ToolStep, idx: number): string {
+    const cmdKey = `${dispatchId}:tool:${step.id || idx}`;
+    const isExpanded = this.expandedCommands.has(cmdKey);
+    const badgeClass = step.status === 'in_progress' ? 'run' : step.status === 'failed' ? 'err' : 'ok';
+    const dur = formatMs(step.duration_ms);
+    const badgeText =
+      step.status === 'in_progress'
+        ? '执行中...'
+        : step.status === 'failed'
+          ? `受限/失败${dur ? ` · ${dur}` : ''}`
+          : `完成${dur ? ` · ${dur}` : ''}`;
+    const body = step.error || step.output || '(无详细输出)';
+    return `
+      <div class="cm-cmd-item">
+        <button type="button" class="cm-cmd-row" data-action="toggle-cmd" data-cmd-key="${escapeHtml(cmdKey)}">
+          <span class="cm-cmd-text" title="${escapeHtml(step.summary || step.tool_name)}">${ICONS.file} ${escapeHtml(step.summary || step.tool_name)}</span>
+          <span class="cm-cmd-badge ${badgeClass}">${escapeHtml(badgeText)}</span>
+        </button>
+        ${
+          isExpanded
+            ? `<div class="cm-cmd-output">${escapeHtml(body)}${step.output_truncated ? '\n... (输出已截断)' : ''}</div>`
+            : ''
+        }
+      </div>
+    `;
   }
 
   private renderCommandStep(dispatchId: string, step: CommandStep, idx: number): string {

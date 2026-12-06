@@ -116,20 +116,20 @@ HEADER_KV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*?)\s*$")
 
 NEGATED_OPT_OUT_RE = re.compile(
     r"(?:"
-    r"\b(?:don'?t|do\s+not|never)\s+(?:skip|omit|bypass|drop)\s+(?:the\s+|a\s+|any\s+)?(?:codex\s+)?(?:re-?audit|audit|review|verification)\b"
-    r"|(?:别|不要|切勿|不能)(?:跳过|省略|免去|忽略).{0,6}(?:codex|复审|再审|审计|复核)"
+    r"\b(?:don'?t|do\s+not|never)\s+(?:skip|omit|bypass|drop)\s+(?:the\s+|a\s+|any\s+)?(?:(?:codex|claude)\s+)?(?:re-?audit|audit|review|verification)\b"
+    r"|(?:别|不要|切勿|不能)(?:跳过|省略|免去|忽略).{0,6}(?:codex|claude|复审|再审|审计|复核)"
     r")",
     re.IGNORECASE,
 )
 
 OPT_OUT_RE = re.compile(
     r"(?:"
-    r"(?:不用|不需要|不必|别|不要|跳过|免去|先别|先不用|暂不|不找|不挂).{0,8}(?:复审|再审|审计|二轮|派单|挂单|审批卡|找\s*codex|调\s*codex|用\s*codex|codex)"
-    r"|\bskip\s+(?:the\s+|a\s+|any\s+)?(?:codex\s+)?(?:re-?audit|audit|follow-?up\s+audit|review|verification)\b"
-    r"|\bskip\s+codex\b"
-    r"|\bno\s+(?:need\s+(?:for\s+)?)?(?:a\s+|the\s+)?(?:codex\s+)?(?:re-?audit|audit|follow-?up\s+audit|review)\b"
-    r"|\bno\s+codex\b"
-    r"|\b(?:don'?t|do\s+not)\s+(?:ask|call|use|dispatch|run|bother(?:\s+with)?|consult)\s+(?:for\s+)?(?:a\s+|the\s+)?codex\b"
+    r"(?:不用|不需要|不必|别|不要|跳过|免去|先别|先不用|暂不|不找|不挂).{0,8}(?:复审|再审|审计|二轮|派单|挂单|审批卡|找\s*(?:codex|claude)|调\s*(?:codex|claude)|用\s*(?:codex|claude)|codex|claude)"
+    r"|\bskip\s+(?:the\s+|a\s+|any\s+)?(?:(?:codex|claude)\s+)?(?:re-?audit|audit|follow-?up\s+audit|review|verification)\b"
+    r"|\bskip\s+(?:codex|claude)\b"
+    r"|\bno\s+(?:need\s+(?:for\s+)?)?(?:a\s+|the\s+)?(?:(?:codex|claude)\s+)?(?:re-?audit|audit|follow-?up\s+audit|review)\b"
+    r"|\bno\s+(?:codex|claude)\b"
+    r"|\b(?:don'?t|do\s+not)\s+(?:ask|call|use|dispatch|run|bother(?:\s+with)?|consult)\s+(?:for\s+)?(?:a\s+|the\s+)?(?:codex|claude)\b"
     r")",
     re.IGNORECASE,
 )
@@ -140,23 +140,36 @@ SHORT_DECLINE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Audit/review/verification offer (requires audit/Codex-review intent; excludes generic "check logs" or declarative remarks).
+NEGATED_OFFER_RE = re.compile(
+    r"(?:"
+    r"(?:不|无需|不用|不必|别|莫)(?:需要|用)?我"
+    r"|\b(?:don'?t|do\s+not)\s+(?:need|want)\s+(?:me\s+to|codex\s+to)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Audit/review/verification offer evaluated per normalized question sentence ending in '?'.
 AUDIT_OFFER_RE = re.compile(
     r"(?:"
-    r"(?:要不要|是否|需不需要|可否|想不想).{0,32}(?:复审|二轮|再审|闭合核验|首轮审计|代码审计|安全审计|红队评审|审批卡|挂一张.{0,12}(?:复审|审计|核验|评审)|codex.{0,16}(?:复审|再审|审计|评审|复核|把关|红队|看一眼|看一下|过一遍|查一下|审一下|核验))"
-    r"|(?:codex.{0,22}(?:复审|再审|审计|评审|复核|把关|红队|看一眼|看一下|过一遍|查一下|审一下|核验|audit|review|check|look)|(?:复审|再审|首轮审计|代码审计|安全审计|闭合核验|审批卡|挂单|挂一张|弹卡).{0,22}codex).{0,28}[？?]"
-    r"|(?:挂一张|挂个单|挂单|弹卡|审批卡).{0,24}(?:复审|审计|核验|评审).{0,16}[？?]"
-    r"|\b(?:would\s+you\s+like|do\s+you\s+want|want\s+me\s+to|shall\s+i|should\s+i|whether\s+to|like\s+me\s+to)\b.{0,48}\b(?:codex.{0,24}(?:audit|re-?audit|review|check|verify|look)|re-?audit|first-?pass\s+audit|verification\s+(?:card|dispatch|audit))\b"
-    r"|\b(?:want\s+codex\s+to|should\s+codex)\b.{0,32}\b(?:audit|re-?audit|review|check|verify|take\s+(?:a|another)\s+look|look\s+(?:over|at))\b"
-    r"|\b(?:codex\s+(?:audit|re-?audit|review|verification|check)|re-?audit|first-?pass\s+audit)\b.{0,32}\?"
-    r")",
-    re.IGNORECASE | re.DOTALL,
+    r"(?:要不要|是否|需不需要|可否|想不想|需要我|要我)[^?]{0,40}(?:复审|二轮|再审|闭合核验|首轮审计|代码审计|安全审计|红队评审|代码评审|审计|复核|核验|(?:codex|claude)[^?]{0,28}(?:复审|再审|审计|评审|复核|把关|红队|看一眼|看一下|过一遍|查一下|审一下|核验))"
+    r"|(?:(?:codex|claude)[^?]{0,28}(?:复审|再审|审计|评审|复核|把关|红队|看一眼|看一下|过一遍|查一下|审一下|核验|audit|review|verify|verification|check|look)|(?:复审|再审|首轮审计|代码审计|安全审计|闭合核验|红队评审|代码评审)[^?]{0,28}(?:codex|claude))"
+    r"|(?:挂一张|开一张|弹一张|挂个单|挂单|弹卡|审批卡|派单卡(?:片)?)[^?]{0,32}(?:复审|再审|审计|核验|红队评审|代码评审|复核)"
+    r"|\b(?:would\s+you\s+like|do\s+you\s+want|want\s+me\s+to|shall\s+i|should\s+i|could\s+i(?:\s+ask)?|can\s+i(?:\s+ask)?|whether\s+to|like\s+me\s+to)\b[^?]{0,48}\b(?:(?:codex|claude)[^?]{0,24}(?:audit|re-?audit|review|check|verify|look)|re-?audit|first-?pass\s+audit|verification\s+(?:card|dispatch|audit))\b"
+    r"|\b(?:want\s+(?:codex|claude)\s+to|should\s+(?:codex|claude)|ask\s+(?:codex|claude)\s+to)\b[^?]{0,32}\b(?:audit|re-?audit|review|check|verify|take\s+(?:a|another)\s+look|look\s+(?:over|at))\b"
+    r"|\b(?:(?:codex|claude)\s+(?:audit|re-?audit|review|verification|check)|re-?audit|first-?pass\s+audit)\b"
+    r")[^?]{0,80}\?$",
+    re.IGNORECASE,
 )
+
+FENCED_CODE_RE = re.compile(r"```[\s\S]*?(?:```|$)")
+QUOTED_SPAN_RE = re.compile(r'(?:"[^"\n]{1,200}"|「[^」\n]{1,200}」|『[^』\n]{1,200}』)')
+LIST_OR_HEADING_RE = re.compile(r"^\s*(?:[-*+#>]|\d+[.)])\s*")
+SENTENCE_END_LINE_RE = re.compile(r"[。！？!?：:]$|\.$")
 
 CLOSING_SKIP_RE = re.compile(
     r"(?:"
-    r"(?:无需|不用|不必|跳过|省略|不再|免去|不需要).{0,16}(?:复审|二轮|再审|首轮审计|代码审计|安全审计|codex|派单|挂单)"
-    r"|\b(?:no\s+(?:need\s+for\s+)?(?:a\s+)?(?:codex\s+)?(?:re-?audit|audit|follow-?up\s+audit)|(?:codex\s+)?(?:re-?audit|audit)\s+is\s+(?:not\s+needed|unnecessary)|skip(?:ping)?\s+(?:the\s+|a\s+)?(?:codex\s+)?(?:re-?audit|audit)(?:\s+this\s+time)?)\b"
+    r"(?:无需|不用|不必|跳过|省略|不再|免去|不需要).{0,16}(?:复审|二轮|再审|首轮审计|代码审计|安全审计|codex|claude|派单|挂单)"
+    r"|\b(?:no\s+(?:need\s+for\s+)?(?:a\s+)?(?:(?:codex|claude)\s+)?(?:re-?audit|audit|follow-?up\s+audit)|(?:(?:codex|claude)\s+)?(?:re-?audit|audit)\s+is\s+(?:not\s+needed|unnecessary)|skip(?:ping)?\s+(?:the\s+|a\s+)?(?:(?:codex|claude)\s+)?(?:re-?audit|audit)(?:\s+this\s+time)?)\b"
     r")",
     re.IGNORECASE,
 )
@@ -561,14 +574,62 @@ def _closing_slice(text: str) -> str:
     return (norm[-900:] if len(norm) > 900 else norm).strip()
 
 
-def _is_closing_audit_offer(text: str) -> bool:
+def _closing_sentences(text: str) -> list[str]:
     tail = _closing_slice(text)
-    return bool(tail and AUDIT_OFFER_RE.search(tail))
+    if not tail:
+        return []
+    cleaned = FENCED_CODE_RE.sub("\n", tail)
+    raw_lines = [ln for ln in cleaned.splitlines() if not ln.lstrip().startswith(">")]
+    joined_lines: list[str] = []
+    for raw_ln in raw_lines:
+        ln = raw_ln.strip()
+        if not ln:
+            joined_lines.append("")
+            continue
+        if (
+            joined_lines
+            and joined_lines[-1]
+            and not SENTENCE_END_LINE_RE.search(joined_lines[-1])
+            and not LIST_OR_HEADING_RE.match(ln)
+        ):
+            joined_lines[-1] = f"{joined_lines[-1]} {ln}"
+        else:
+            joined_lines.append(ln)
+
+    merged = "\n".join(joined_lines)
+    merged = merged.replace("**", "").replace("__", "")
+    merged = QUOTED_SPAN_RE.sub(" ", merged)
+    merged = merged.replace("？", "?").replace("！", "!")
+
+    sentences: list[str] = []
+    for chunk in re.split(r"(?:\n+|。|!|\.(?=\s|$))", merged):
+        part = chunk.strip()
+        if not part:
+            continue
+        for sub in re.split(r"(?<=\?)\s*", part):
+            s = sub.strip()
+            if s:
+                sentences.append(s)
+    return sentences
+
+
+def _is_closing_audit_offer(text: str) -> bool:
+    for sent in _closing_sentences(text):
+        if not sent.endswith("?"):
+            continue
+        if NEGATED_OFFER_RE.search(sent):
+            continue
+        if AUDIT_OFFER_RE.search(sent):
+            return True
+    return False
 
 
 def _is_closing_skip(text: str) -> bool:
-    tail = _closing_slice(text)
-    return bool(tail and CLOSING_SKIP_RE.search(tail))
+    for sent in _closing_sentences(text):
+        candidate = NEGATED_OPT_OUT_RE.sub(" ", sent) if NEGATED_OPT_OUT_RE.search(sent) else sent
+        if CLOSING_SKIP_RE.search(candidate):
+            return True
+    return False
 
 
 def _parse_header_json(text: str) -> dict[str, Any] | None:
@@ -590,15 +651,18 @@ def _parse_header_json(text: str) -> dict[str, Any] | None:
     return None
 
 
-def _extract_dispatch_header(result_content: str, transcript_path: Path) -> tuple[str, str]:
-    """Return (status_lower, dispatch_id) from header first, falling back to saved output wrapper."""
+def _extract_dispatch_header_full(result_content: str, transcript_path: Path) -> tuple[str, str, str]:
+    """Return (status_lower, dispatch_id, provider) from header first, falling back to saved output wrapper."""
     if not result_content:
-        return ("", "")
+        return ("", "", "codex")
 
-    # Prefer the inline JSON header first so quoted text in a report body can never override it.
     inline_obj = _parse_header_json(result_content)
     if inline_obj is not None:
-        return (str(inline_obj.get("status") or "").lower(), str(inline_obj.get("dispatch_id") or ""))
+        return (
+            str(inline_obj.get("status") or "").lower(),
+            str(inline_obj.get("dispatch_id") or ""),
+            str(inline_obj.get("provider") or "codex"),
+        )
 
     m = SAVED_OUTPUT_LINE_RE.search(result_content)
     if m:
@@ -617,10 +681,16 @@ def _extract_dispatch_header(result_content: str, transcript_path: Path) -> tupl
                             return (
                                 str(saved_obj.get("status") or "").lower(),
                                 str(saved_obj.get("dispatch_id") or ""),
+                                str(saved_obj.get("provider") or "codex"),
                             )
             except Exception:
-                return ("", "")
-    return ("", "")
+                return ("", "", "codex")
+    return ("", "", "codex")
+
+
+def _extract_dispatch_header(result_content: str, transcript_path: Path) -> tuple[str, str]:
+    status, did, _ = _extract_dispatch_header_full(result_content, transcript_path)
+    return (status, did)
 
 
 def _state_dir() -> Path:
@@ -740,6 +810,8 @@ def _format_shown_files(paths: list[str]) -> str:
 
 
 def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
+    if os.environ.get("CODEX_MONITOR_CHILD") == "1":
+        return {}
     if not isinstance(payload, dict):
         return {}
 
@@ -954,10 +1026,13 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
     # Scan Codex monitor tool calls with confirmed GENERIC results (strict server & dispatch_id match).
     seen_completed_ids: dict[str, int] = {}
     last_codex_completed_row = -1
+    last_completed_provider = "codex"
     last_codex_propose_row = -1
     codex_proposed_or_rejected = False
 
     for pe in planner_events:
+        if time.monotonic() > deadline:
+            return {}
         tcs, from_full = _resolved_tool_calls(pe)
         results = pe["generic_results"]
         for tc_idx, tc in enumerate(tcs):
@@ -974,7 +1049,7 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
                 codex_proposed_or_rejected = True
             elif tname == "get_codex_dispatch_result":
                 r_content, _ = _resolved_text(gr)
-                disp_status, resp_id = _extract_dispatch_header(r_content, transcript_path)
+                disp_status, resp_id, resp_provider = _extract_dispatch_header_full(r_content, transcript_path)
                 req_id = _extract_requested_dispatch_id(tc, from_full=from_full)
                 if not req_id or not resp_id or req_id != resp_id:
                     continue
@@ -982,7 +1057,9 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
                     # Only advance completion boundary on the FIRST time this completed dispatch is read.
                     if resp_id not in seen_completed_ids:
                         seen_completed_ids[resp_id] = gr["row"]
-                        last_codex_completed_row = max(last_codex_completed_row, gr["row"])
+                        if gr["row"] >= last_codex_completed_row:
+                            last_codex_completed_row = gr["row"]
+                            last_completed_provider = resp_provider or "codex"
                 elif disp_status == "rejected":
                     codex_proposed_or_rejected = True
 
@@ -996,6 +1073,8 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
     p_cursor = 0
     num_planners = len(planner_events)
     for idx, u in enumerate(explicit_users):
+        if time.monotonic() > deadline:
+            return {}
         u_row = u["row"]
         prev_last_planner: dict[str, Any] | None = None
         while p_cursor < num_planners and planner_events[p_cursor]["row"] < u_row:
@@ -1084,13 +1163,14 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
         if not tier1_files:
             return {}
         shown = _format_shown_files(tier1_files)
+        prov_label = "Claude" if last_completed_provider == "claude_agy" else "Codex"
         return {
             "decision": "continue",
             "reason": (
-                f"[Codex Re-Audit Guard] You modified code/config files ({shown}) in this turn after reading "
-                "a completed Codex dispatch result, without proposing a follow-up dispatch or asking the user "
-                "about a verification re-audit. Before concluding, add one concise bold closing line asking "
-                "the user whether to pop a read-only Codex verification card (ask first, then pop the card "
+                f"[{prov_label} Re-Audit Guard] You modified code/config files ({shown}) in this turn after reading "
+                f"a completed {prov_label} dispatch result, without proposing a follow-up dispatch or asking the user "
+                f"about a verification re-audit. Before concluding, add one concise bold closing line asking "
+                f"the user whether to pop a read-only {prov_label} verification card (ask first, then pop the card "
                 "once they confirm), or briefly state why a re-audit is unnecessary (e.g., trivial/cosmetic "
                 "edit or already converged)."
             ),
@@ -1184,6 +1264,10 @@ def evaluate_stop_event(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def main() -> int:
+    if os.environ.get("CODEX_MONITOR_CHILD") == "1":
+        sys.stdout.write("{}")
+        sys.stdout.flush()
+        return 0
     try:
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}

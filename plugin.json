@@ -1,8 +1,8 @@
 {
   "name": "codex-monitor",
   "displayName": "Codex Monitor",
-  "description": "Real-time Antigravity × Codex collaboration monitor, 0-token quota dashboard, and one-click dispatch approval panel for Gemini-delegated Codex tasks.",
-  "version": "2.1.0",
+  "description": "Real-time dual-engine Antigravity × Codex & Claude (via agy CLI) monitor, 0-token quota dashboard, and one-click dispatch approval panel.",
+  "version": "2.2.0",
   "author": {
     "name": "Jianyu Ren",
     "url": "https://github.com/Sitgttish"

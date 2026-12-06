@@ -294,6 +294,25 @@ else
   echo "[✓] 检测到 Codex 登录凭据 (~/.codex/auth.json)"
 fi
 
+AGY_BIN=""
+for candidate in \
+  "${CODEX_MONITOR_AGY_BIN:-}" \
+  "$(command -v agy 2>/dev/null || true)" \
+  "${HOME}/.local/bin/agy" \
+  "/opt/homebrew/bin/agy" \
+  "/usr/local/bin/agy"; do
+  if [[ -n "$candidate" && -x "$candidate" ]]; then
+    AGY_BIN="$candidate"
+    break
+  fi
+done
+
+if [[ -n "$AGY_BIN" ]]; then
+  echo "[✓] 检测到可选 Antigravity CLI (Claude 双引擎就绪): ${AGY_BIN}"
+else
+  echo "[i] 未检测到 agy CLI（可选：如想启用 Google 订阅 Claude 派单，安装并登录 agy 即可；不影响 Codex 使用）"
+fi
+
 echo ""
 echo "下一步："
 echo "  1. 打开 Antigravity（无需重启，插件会自动加载；若之前装过旧版，请在 MCP Servers 中刷新 codex-monitor_monitor）。"

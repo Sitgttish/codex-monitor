@@ -2767,3 +2767,76 @@ html[data-surface='inline'] .cm-timeline-inner,
   max-width: none;
   gap: 10px;
 }
+
+
+/* ==========================================================================
+   Dual-Engine (Codex + Claude via Google Subscription) Additions
+   ========================================================================== */
+
+.cm-engine-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--cm-border);
+  background: var(--cm-bg-surface);
+  color: var(--cm-text-secondary);
+}
+
+.cm-engine-pill.claude {
+  color: #b45309;
+  background: rgba(217, 119, 6, 0.1);
+  border-color: rgba(217, 119, 6, 0.25);
+}
+
+[data-theme='dark'] .cm-engine-pill.claude {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.3);
+}
+
+.cm-engine-pill.codex {
+  color: var(--cm-brand);
+  background: var(--cm-brand-soft);
+  border-color: rgba(59, 130, 246, 0.22);
+}
+
+.cm-quota-divider {
+  height: 1px;
+  background: var(--cm-border);
+  margin: 12px 0;
+}
+
+.cm-quota-sub-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+.cm-warning-banner {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #92400e;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.28);
+}
+
+[data-theme='dark'] .cm-warning-banner {
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.3);
+}
+
+.cm-quota-mini-sep {
+  opacity: 0.45;
+  margin: 0 2px;
+}

@@ -2,6 +2,7 @@ import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextp
 import { z } from 'zod';
 import { MonitorView } from './render';
 import type {
+  DispatchProvider,
   FingerprintState,
   InlineState,
   MonitorListState,
@@ -21,8 +22,11 @@ let dispatch: string | null = null;
 let inputTarget: { thread: string | null; dispatch: string | null } | null = null;
 let detail: SessionDetail | null = null;
 let quota: QuotaSnapshot | null = null;
+let claudeQuota: QuotaSnapshot | null = null;
 let quotaRevision = 0;
+let claudeQuotaRevision = 0;
 let quotaLoading = false;
+let claudeQuotaLoading = false;
 let listSampleTime = 0;
 let rendered = '';
 let fingerprint = '';
@@ -39,6 +43,10 @@ let boundDispatchId: string | null = null;
 let boundSessionKey: string | null = null;
 let disposed = false;
 const TERMINAL_STATUSES = new Set(['completed', 'rejected', 'failed', 'cancelled']);
+
+function engineLabel(provider?: DispatchProvider | null): string {
+  return provider === 'claude_agy' ? 'Claude' : 'Codex';
+}
 
 function syncSurface() {
   const canNotify = Boolean(app.getHostCapabilities()?.message);
@@ -126,6 +134,13 @@ function target(key: string | null, id: string | null) {
   revision++;
 }
 
+function mergedQuotaByProvider(): Partial<Record<DispatchProvider, QuotaSnapshot>> {
+  const map: Partial<Record<DispatchProvider, QuotaSnapshot>> = {};
+  if (quota) map.codex = quota;
+  if (claudeQuota) map.claude_agy = claudeQuota;
+  return map;
+}
+
 function renderList() {
   if (!list) return;
   const delta = view.getViewMode() === 'overview' && list.running_count
@@ -135,12 +150,13 @@ function renderList() {
     sessions: project.sessions.map(session => session.status === 'running' && session.elapsed_seconds != null
       ? { ...session, elapsed_seconds: session.elapsed_seconds + delta } : session),
   })) : list.projects;
-  view.setListState({ ...list, projects, quota }, selected);
+  view.setListState({ ...list, projects, quota, quota_by_provider: mergedQuotaByProvider() }, selected);
 }
 
 async function refresh(initial?: MonitorListState, focus = false) {
   const version = revision;
   const quotaVersion = quotaRevision;
+  const claudeVersion = claudeQuotaRevision;
   const state = initial ?? await call<MonitorListState>('app_list_state');
   const sampleTime = initial && initial === list ? listSampleTime : performance.now();
   if (version !== revision || disposed) return;
@@ -176,10 +192,15 @@ async function refresh(initial?: MonitorListState, focus = false) {
   if (version !== revision || disposed) return;
   list = state;
   listSampleTime = sampleTime;
-  const snapshot = state.quota;
+  const snapshot = state.quota ?? state.quota_by_provider?.codex ?? null;
   if (quotaVersion === quotaRevision && snapshot && (!quota?.captured_at
     || (snapshot.captured_at && Date.parse(snapshot.captured_at) >= Date.parse(quota.captured_at)))) {
     quota = snapshot;
+  }
+  const cSnap = state.quota_by_provider?.claude_agy ?? null;
+  if (claudeVersion === claudeQuotaRevision && cSnap && (!claudeQuota?.captured_at
+    || (cSnap.captured_at && Date.parse(cSnap.captured_at) >= Date.parse(claudeQuota.captured_at)))) {
+    claudeQuota = cSnap;
   }
   selected = session?.session_key ?? key;
   renderList();
@@ -213,20 +234,62 @@ async function refresh(initial?: MonitorListState, focus = false) {
   }
 }
 
-function setQuota(snapshot: QuotaSnapshot) {
-  quota = snapshot;
-  quotaRevision++;
-  view.setQuota(snapshot);
+function setQuota(snapshot: QuotaSnapshot, provider: DispatchProvider = 'codex') {
+  if (provider === 'claude_agy') {
+    claudeQuota = snapshot;
+    claudeQuotaRevision++;
+    view.setProviderQuota('claude_agy', snapshot);
+  } else {
+    quota = snapshot;
+    quotaRevision++;
+    view.setQuota(snapshot);
+  }
+  if (snapshot.quota_by_provider) {
+    if (provider !== 'codex' && snapshot.quota_by_provider.codex) {
+      quota = snapshot.quota_by_provider.codex;
+      quotaRevision++;
+      view.setQuota(quota);
+    }
+    if (provider !== 'claude_agy' && snapshot.quota_by_provider.claude_agy) {
+      claudeQuota = snapshot.quota_by_provider.claude_agy;
+      claudeQuotaRevision++;
+      view.setProviderQuota('claude_agy', claudeQuota);
+    }
+  }
 }
 
-async function refreshQuota(manual: boolean) {
-  if (!ready || quotaLoading) return;
+async function refreshQuota(manual: boolean, provider?: DispatchProvider | 'all') {
+  if (!ready) return;
+  if (provider === 'claude_agy') {
+    if (claudeQuotaLoading) return;
+    claudeQuotaLoading = true;
+    view.setProviderQuotaLoading('claude_agy', true);
+    try {
+      const snapshot = await call<QuotaSnapshot>('app_refresh_quota', { provider: 'claude_agy' });
+      if (!ready) return;
+      setQuota(snapshot, 'claude_agy');
+      if (manual) {
+        const toast = !snapshot.error ? 'Claude 额度已实时校准'
+          : snapshot.available ? '已显示可用 Claude 额度，校准或缓存未完成' : '暂时无法获取 Claude 额度';
+        view.showToast(toast);
+      }
+    } catch {
+      if (ready && manual) view.showToast('暂时无法校准 Claude 额度');
+    } finally {
+      claudeQuotaLoading = false;
+      if (ready) view.setProviderQuotaLoading('claude_agy', false);
+    }
+    return;
+  }
+
+  if (quotaLoading) return;
   quotaLoading = true;
   view.setQuotaLoading(true);
   try {
-    const snapshot = await call<QuotaSnapshot>('app_refresh_quota');
+    const args = provider ? { provider } : {};
+    const snapshot = await call<QuotaSnapshot>('app_refresh_quota', args);
     if (!ready) return;
-    setQuota(snapshot);
+    setQuota(snapshot, 'codex');
     if (manual) {
       const toast = !snapshot.error ? '额度已实时校准'
         : snapshot.available ? '已显示可用额度，校准或缓存未完成' : '暂时无法获取额度';
@@ -276,42 +339,49 @@ const view = new MonitorView(document.querySelector<HTMLElement>('#app')!, {
     void run(() => refresh(list, true));
   },
   onApprove: payload => {
-    const { session_key: clickedSessionKey, ...serverArgs } = payload;
+    const { session_key: clickedSessionKey, provider: payloadProvider, ...serverArgs } = payload;
     const actedSessionKey = clickedSessionKey ?? detail?.session_key ?? selected;
+    const provider: DispatchProvider = payloadProvider ?? detail?.provider ?? 'codex';
+    const label = engineLabel(provider);
     const shouldNotify = canAutoNotifyDispatch(payload.dispatch_id, actedSessionKey);
     return run(async () => {
       if (isInlineApproval && payload.dispatch_id !== inlineDispatchId) {
         throw new Error('内联卡片尚未绑定到该派单，已阻止误审批');
       }
-      await call('app_approve_dispatch', { ...serverArgs });
+      await call('app_approve_dispatch', {
+        ...serverArgs,
+        fast_mode: provider === 'claude_agy' ? false : serverArgs.fast_mode,
+      });
       await refreshAfterAction();
       const { dispatch_id, model, effort, sandbox, fast_mode } = serverArgs;
-      const fastLabel = fast_mode ? ' · Fast Mode' : '';
-      const receipt = `我已在 Codex Monitor 批准派单 ${dispatch_id}（模型 ${model} / ${effort} / ${sandbox}${fastLabel}），Codex 已开始后台执行。如尚未启动后台 waiter，请运行 wait_dispatch.py 等待完成并核验后用大白话汇总结果。`;
+      const fastLabel = provider === 'codex' && fast_mode ? ' · Fast Mode' : '';
+      const receipt = provider === 'claude_agy'
+        ? `我已在 Codex Monitor 批准 Claude（Google 订阅）派单 ${dispatch_id}（模型 ${model} / ${effort} / ${sandbox}），Claude 已开始后台执行。如尚未启动后台 waiter，请运行 wait_dispatch.py 等待完成并核验后用大白话汇总结果。`
+        : `我已在 Codex Monitor 批准派单 ${dispatch_id}（模型 ${model} / ${effort} / ${sandbox}${fastLabel}），Codex 已开始后台执行。如尚未启动后台 waiter，请运行 wait_dispatch.py 等待完成并核验后用大白话汇总结果。`;
       if (shouldNotify) {
-        view.showToast('已批准，Codex 正在启动...');
+        view.showToast(`已批准，${label} 正在启动...`);
         await message(receipt, {
           dispatchId: dispatch_id,
           tone: 'warn',
-          title: '已批准并启动 Codex，但自动通知对话未送达',
-          detail: 'Codex 已在后台执行。你可以点击右侧按钮复制回执发回对话，或等待后台监听自动汇总。',
+          title: `已批准并启动 ${label}，但自动通知对话未送达`,
+          detail: `${label} 已在后台执行。你可以点击右侧按钮复制回执发回对话，或等待后台监听自动汇总。`,
           copyText: receipt,
         });
       } else if (app.getHostCapabilities()?.message) {
-        view.showToast('已批准并启动 Codex（未绑定目标对话，可复制回执）', 4500);
+        view.showToast(`已批准并启动 ${label}（未绑定目标对话，可复制回执）`, 4500);
         view.setNoticeBanner({
           dispatchId: dispatch_id,
           tone: 'success',
-          title: '已批准并在后台启动 Codex（未自动通知当前对话）',
+          title: `已批准并在后台启动 ${label}（未自动通知当前对话）`,
           detail: '该派单未绑定到当前对话（跨会话浏览或通用面板打开），为避免串台未自动发消息。可点右侧一键复制回执发回原对话。',
           copyText: receipt,
         });
       } else {
-        view.showToast('已批准并启动 Codex（当前为全局视图，完成后可回到对话让 Gemini 汇总）', 4800);
+        view.showToast(`已批准并启动 ${label}（当前为全局视图，完成后可回到对话让 Gemini 汇总）`, 4800);
         view.setNoticeBanner({
           dispatchId: dispatch_id,
           tone: 'success',
-          title: '已批准并在后台启动 Codex（全局视图）',
+          title: `已批准并在后台启动 ${label}（全局视图）`,
           detail: '全局视图不绑定具体对话，无法直接发消息。若原对话已挂后台自动监听，跑完后会自动唤醒汇总；若为旧对话，可点右侧一键复制回执发回原对话。',
           copyText: receipt,
         });
@@ -319,8 +389,10 @@ const view = new MonitorView(document.querySelector<HTMLElement>('#app')!, {
     });
   },
   onReject: payload => {
-    const { session_key: clickedSessionKey, ...serverArgs } = payload;
+    const { session_key: clickedSessionKey, provider: payloadProvider, ...serverArgs } = payload;
     const actedSessionKey = clickedSessionKey ?? detail?.session_key ?? selected;
+    const provider: DispatchProvider = payloadProvider ?? detail?.provider ?? 'codex';
+    const label = engineLabel(provider);
     const shouldNotify = canAutoNotifyDispatch(payload.dispatch_id, actedSessionKey);
     return run(async () => {
       if (isInlineApproval && payload.dispatch_id !== inlineDispatchId) {
@@ -335,7 +407,7 @@ const view = new MonitorView(document.querySelector<HTMLElement>('#app')!, {
           dispatchId: serverArgs.dispatch_id,
           tone: 'warn',
           title: '已拒绝此派单，但自动通知对话未送达',
-          detail: '未向 Codex 发送请求。可点击右侧复制回执告知 Gemini。',
+          detail: `未向 ${label} 发送请求。可点击右侧复制回执告知 Gemini。`,
           copyText: rejectReceipt,
         });
       } else if (app.getHostCapabilities()?.message) {
@@ -353,7 +425,7 @@ const view = new MonitorView(document.querySelector<HTMLElement>('#app')!, {
           dispatchId: serverArgs.dispatch_id,
           tone: 'neutral',
           title: '已拒绝此派单（全局视图）',
-          detail: '未向 Codex 发送请求。若原对话已挂后台监听，1 秒内会自动唤醒；若为旧对话，可点右侧复制回执告知 Gemini。',
+          detail: `未向 ${label} 发送请求。若原对话已挂后台监听，1 秒内会自动唤醒；若为旧对话，可点右侧复制回执告知 Gemini。`,
           copyText: rejectReceipt,
         });
       }
@@ -372,7 +444,7 @@ const view = new MonitorView(document.querySelector<HTMLElement>('#app')!, {
     theme_override: document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark',
   })); },
   onRefresh: () => { void run(() => refresh()); },
-  onRefreshQuota: () => refreshQuota(true),
+  onRefreshQuota: provider => refreshQuota(true, provider),
   onViewModeChange(mode) {
     if (mode === 'overview') {
       renderList();
@@ -384,7 +456,30 @@ const view = new MonitorView(document.querySelector<HTMLElement>('#app')!, {
     }
   },
   onOpenFile: filePath => { void run(async () => {
-    const absolute = filePath.startsWith('/') ? filePath : `${detail?.work_dir ?? ''}/${filePath}`;
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(filePath) || filePath.includes('\0')) {
+      view.showToast('已拦截无效文件路径');
+      return;
+    }
+    const normalizeSegments = (raw: string): string => {
+      const out: string[] = [];
+      for (const seg of raw.split('/')) {
+        if (!seg || seg === '.') continue;
+        if (seg === '..') out.pop();
+        else out.push(seg);
+      }
+      return '/' + out.join('/');
+    };
+    let absolute: string;
+    if (filePath.startsWith('/')) {
+      absolute = normalizeSegments(filePath);
+    } else {
+      const baseDir = detail?.work_dir ? normalizeSegments(detail.work_dir) : '';
+      absolute = normalizeSegments(`${baseDir}/${filePath}`);
+      if (baseDir && absolute !== baseDir && !absolute.startsWith(baseDir + '/')) {
+        view.showToast('已拦截越出工作目录的相对路径');
+        return;
+      }
+    }
     const request = { method: 'com.google.antigravity/toggle-aux-pane',
       params: { tabType: 'fileView', uri: 'file://' + encodeURI(absolute).replace(/#/g, '%23').replace(/\?/g, '%3F') } };
     try {
@@ -569,7 +664,7 @@ await run(async () => {
       try {
         const version = quotaRevision;
         const snapshot = await call<QuotaSnapshot>('app_get_quota');
-        if (ready && !disposed && version === quotaRevision) setQuota(snapshot);
+        if (ready && !disposed && version === quotaRevision) setQuota(snapshot, 'codex');
       } catch { /* The standalone quota check does not affect dispatch synchronization. */ }
     }
   }

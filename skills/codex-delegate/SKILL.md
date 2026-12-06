@@ -35,6 +35,9 @@ description: >-
      - `source_conversation`：简短对话标签，方便在全局总览里区分不同对话的进度
      - `prompt`：完整、高密度的技术指令（见规则 2）
      - `work_dir`：目标项目根目录的绝对路径
+     - `provider`（可选，默认 `"codex"`）：
+       - `"codex"`：派给本机 OpenAI Codex（ChatGPT Pro，支持 `gpt-6.2-astra` / `gpt-6.2-sol` 等、`effort: low..ultra`、可选 `fast_mode`）
+       - `"claude_agy"`：派给 Google 订阅里的 Claude 模型（通过本机 `agy` CLI，需显式传 `model: "claude-opus-5-5"` 或 `"claude-sonnet-5-5"`、`effort: "low" | "medium" | "high"`、`fast_mode: false`；`read-only` 硬禁写/命令/外网/MCP，`workspace-write` 允许直接编辑工作区文件但仍禁命令/外网/MCP）
      - `model` / `effort` / `sandbox` / `fast_mode`：
        - `sandbox` **默认必须为 `read-only`**；仅当用户明确要求让 Codex 直接修改代码时才选用 `workspace-write`，严禁使用 `danger-full-access`
        - `effort` 常规用 `high`，极复杂推导/审计可选 `xhigh` / `max`

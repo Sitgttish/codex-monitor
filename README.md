@@ -1,6 +1,6 @@
 # Codex Monitor（Antigravity 原生插件）
 
-**Codex Monitor** 是一款面向 **Antigravity** 的原生插件（MCP App + Skill + Rules + Stop Hook），用于在日常开发中把 **Gemini（Antigravity）** 和 **OpenAI Codex CLI** 串成一条可视化、可控额度、零越权的双模型协作流水线：
+- **Codex Monitor** 是一款面向 **Antigravity** 的原生插件（MCP App + Skill + Rules + Stop Hook），用于在日常开发中把 **Gemini（Antigravity）**、**OpenAI Codex CLI（GPT-6）** 以及可选的 **Google 订阅 Claude（通过本机 `agy` CLI）** 串成一条可视化、可控额度、零越权的多模型协作流水线：
 
 - **Gemini 负责**：日常对话沟通、前置读代码与排障、撰写高密度英文技术派单、核验结果并用大白话汇报。
 - **Codex 负责**：高难度推理、代码审计、复杂重构与架构第二意见。
@@ -15,11 +15,11 @@
    - **右侧辅助栏（`aux_pane`）**：聚焦当前对话的待审批卡片与实时执行流，顶栏可一键切换 `总览 | 详情`。
 2. **人话任务摘要 + 折叠技术指令**
    - 审批卡片顶部置顶展示 2–3 句中文「人话摘要」，不用硬啃长段英文技术 Prompt；完整技术指令收进可展开抽屉，随时核对。
-3. **审批卡一键微调 + `⚡ Fast Mode` 开关**
-   - 点击同意前，可直接在卡片上切换 **模型**（自动读取本机 `~/.codex/models_cache.json`）、**推理强度**（`low` / `medium` / `high` / `xhigh` / `max` / `ultra`）、**沙箱权限**（`read-only` / `workspace-write`）以及 **速度通道**（`标准速度` / `⚡ Fast Mode`）。
-4. **0-Token 实时额度 + Token / 缓存命中率统计**
-   - 双层 0-Token 额度引擎：优先毫秒级读取本地 rollout 尾部的 `rate_limits` 元数据（绝不解码个人对话文本），并支持通过 `codex app-server` 按需实时校准。
-   - 按项目展示真实 Token 消耗、Prompt 缓存命中率与本周期剩余可用量粗估，并自动对多轮 `resume` 累计用量去重。
+3. **双引擎审批卡一键微调（Codex + 可选 Claude via `agy`）**
+   - 支持在统一审批卡与监控台中派单给 **OpenAI Codex（ChatGPT Pro）** 或 **Google 订阅 Claude（Opus 5.5 / Sonnet 5.5，通过本机 `agy` CLI 无头调用）**；未安装 `agy` 时自动优雅降级，Codex 功能 100% 正常可用。
+   - Codex 卡片支持切换模型、推理强度（`low`–`ultra`）、沙箱权限（`read-only` / `workspace-write`）与 `⚡ Fast Mode`；Claude 卡片自动锁定 `low / medium / high`、隐藏不适用的 Fast Mode、使用 NDJSON `stdin` 传参，并通过 `--settings` 硬拦截命令/外网/MCP（`read-only` 额外禁写）。
+4. **0-Token 双订阅额度 + 分账 Token / 缓存统计**
+   - 双层 0-Token 额度引擎：Codex 优先毫秒级读取本地 rollout 尾部 `rate_limits` 元数据并支持 `codex app-server` 实时校准；Claude 通过 `agy usage --json` 按需校准并本地缓存，两套订阅的 Token、缓存命中率与剩余次数粗估完全分账、互不串台。
 5. **5 类主动提派单节点 + 双档 Stop Hook 防遗漏守卫（先问后弹卡）**
    - 内置常驻插件规则（`rules/AGENTS.md`）与协作 Skill（`skills/codex-delegate/SKILL.md`），即便对话中未主动提及 Codex，Antigravity 也会在 5 类关键工程节点结束时用**一句话主动询问**（经用户确认后才弹出审批卡，绝不私自扣额度）：
      1. **审计改完后闭合复审（档位 1）**：照 Codex 意见改完代码并跑绿测试后，询问是否复用同目录 `thread_id` 做二轮只读复审；
@@ -32,7 +32,7 @@
    - **防模型越权**：模型仅可见 4 个只读/提单工具（`open_codex_monitor`、`propose_codex_dispatch`、`get_codex_dispatch_result`、`list_codex_dispatches`）；全部 10 个审批、取消、偏好设置工具锁死 `visibility: ["app"]`，对模型完全不可见。
    - **严格沙箱白名单**：仅允许 `read-only` 与 `workspace-write`，拒绝 `danger-full-access`。
    - **隔离个人对话**：仅索引 `~/.codex/gemini-bridge-logs/` 下的 Gemini 派单记录，不会展示你的个人 Codex 聊天记录。
-   - **零外链单文件前端**：前端已预编译为单个零外链文件 `ui/app.html`（~499 KB），使用期无需安装 Node.js。
+   - **零外链单文件前端**：前端已预编译为单个零外链文件 `ui/app.html`（~510 KB），使用期无需安装 Node.js。
 
 ---
 

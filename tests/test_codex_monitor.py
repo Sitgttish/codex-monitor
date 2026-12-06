@@ -1204,7 +1204,17 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
 
 class BundleTests(unittest.TestCase):
     def test_sdk_host_pane_and_global(self):
-        for mode in ("pane", "global", "global-thread", "inline", "inline-safety", "pane-cross-session", "pane-unbound"):
+        for mode in (
+            "pane",
+            "global",
+            "global-thread",
+            "inline",
+            "inline-safety",
+            "pane-cross-session",
+            "pane-unbound",
+            "claude-inline",
+            "claude-global",
+        ):
             with self.subTest(mode=mode):
                 proc = subprocess.run(
                     ["node", str(ROOT / "tests/ui_host.mjs"), mode],
@@ -2177,6 +2187,673 @@ class ReauditGuardTests(unittest.TestCase):
             self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_full_gr_delta)}).get("decision"),
             "continue",
         )
+
+        # (e) Natural Chinese/English closing offers (incl. filenames, soft wraps, full-width '？', 'Could I ask') pass silently,
+        # while declarative/negated/quoted/cross-sentence/non-audit offers and reversed-intent skips still trigger continue.
+        for natural_offer in (
+            "**需要我开一张全新的只读 Codex 派单卡，让它顺手复核一下 `set_chat_prefix.py` 的边界校验与错误处理吗？**（不需要的话直接跳过就行。）",
+            "需要我帮你弹一张只读派单卡片做首轮审计吗？",
+            "要不要开一张派单卡顺手复核一下 `reaudit_stop_hook.py` 的正则边界？",
+            "**需要我请 Codex\n复核一下吗？**",
+            "**First-pass audit？**",
+            "Could I ask Codex to verify this patch?",
+        ):
+            t_nat = self._write_transcript(
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "写个新脚本"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/set_chat_prefix.py", "Content": big_module}}]},
+                    self._done(2, "Created file."),
+                    {"step_index": 3, "type": "PLANNER_RESPONSE", "content": natural_offer},
+                ]
+            )
+            self.assertEqual(
+                self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_nat)}),
+                {},
+                natural_offer,
+            )
+
+        for non_offer in (
+            "已按 Codex 复审意见修完。接下来要继续部署吗？",
+            "这里需要我把审批卡的样式修一下。",
+            "要不要开一张 Codex 派单卡让它帮你实现导出功能？",
+            "已确认是否需要复审。",
+            "不需要我复核吗？",
+            "要不要开一张 Codex 审批卡让它写代码？",
+            "Would you like a summary. Codex review is complete.",
+            "> 要不要让 Codex 复审？\n已修完代码。",
+            "日志里提到了“要不要让 Codex 复审？”，但这次还没问。",
+            "Don't skip the audit.",
+            "不要跳过复审。",
+        ):
+            t_non = self._write_transcript(
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "写个新脚本"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "/repo/set_chat_prefix.py", "Content": big_module}}]},
+                    self._done(2, "Created file."),
+                    {"step_index": 3, "type": "PLANNER_RESPONSE", "content": non_offer},
+                ]
+            )
+            self.assertEqual(
+                self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_non)}).get("decision"),
+                "continue",
+                non_offer,
+            )
+
+        # Multiline closing offer followed by short user decline "不用了" must count as opt-out on next turn.
+        t_multiline_optout = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "审一下"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": '"codex-monitor_monitor"', "ToolName": '"get_codex_dispatch_result"', "Arguments": '{"dispatch_id":"d1"}'}}]},
+                self._done(2, self._completed_result_content("d1")),
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "**需要我请 Codex\n复核一下吗？**"},
+                {"step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "不用了"},
+                {"step_index": 5, "type": "PLANNER_RESPONSE", "content": "好的。"},
+                {"step_index": 6, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "继续微调"},
+                {"step_index": 7, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": '"/repo/a.py"'}}]},
+                self._done(8, "Made 1 replacement (+2/-1 lines)."),
+                {"step_index": 9, "type": "PLANNER_RESPONSE", "content": "微调完成。"},
+            ]
+        )
+        self.assertEqual(
+            self._run_hook({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": str(t_multiline_optout)}),
+            {},
+        )
+
+
+class ClaudeDualEngineTests(unittest.TestCase):
+    def setUp(self):
+        from server.runner import Runner
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name).resolve()
+        self.work_a = self.base / "proj-a"
+        self.work_b = self.base / "proj-b"
+        self.work_a.mkdir()
+        self.work_b.mkdir()
+        self.store = Store(self.base / "logs", self.base / "sessions", self.base / "data")
+        self.runner = Runner(self.store)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _write_mock_agy(self, script_body: str) -> Path:
+        path = self.base / "mock-agy"
+        path.write_text("#!/usr/bin/env python3\n" + script_body, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def test_provider_validation_and_namespace_isolation(self):
+        for model in ("claude-opus-5-5", "claude-sonnet-5-5"):
+            for effort in ("low", "medium", "high"):
+                rec = self.store.propose(
+                    objective=f"Audit {model}-{effort}",
+                    prompt="Inspect code carefully.",
+                    work_dir=str(self.work_a),
+                    model=model,
+                    effort=effort,
+                    sandbox="read-only",
+                    context_summary="",
+                    context_files=[],
+                    resume_session_id=None,
+                    gemini_model="Gemini 4 Neon",
+                    provider="claude_agy",
+                )
+                self.assertEqual(rec["provider"], "claude_agy")
+                self.assertEqual(rec["resolved_model"], f"{model}-{effort}")
+                self.assertFalse(rec["fast_mode"])
+                self.assertTrue((self.store.claude_dispatches / f"{rec['dispatch_id']}.json").is_file())
+                self.assertFalse((self.store.dispatches / f"{rec['dispatch_id']}.json").exists())
+
+        # Legacy Codex dispatches directory must remain invisible to Claude proposals.
+        self.assertEqual(list(self.store.dispatches.glob("*.json")), [])
+
+        bad_cases = [
+            dict(provider="claude_agy", model="gpt-6.2-astra", effort="high", fast_mode=False),
+            dict(provider="claude_agy", model="claude-opus-5-5", effort="ultra", fast_mode=False),
+            dict(provider="claude_agy", model="claude-opus-5-5", effort="high", fast_mode=True),
+            dict(provider="claude_agy", model="claude-opus-5-5-high", effort="low", fast_mode=False),
+            dict(provider="codex", model="claude-opus-5-5", effort="high", fast_mode=False),
+            dict(provider="unknown_engine", model="gpt-6-astra", effort="high", fast_mode=False),
+        ]
+        for kwargs in bad_cases:
+            with self.assertRaises(ValueError, msg=str(kwargs)):
+                self.store.propose(
+                    objective="Bad",
+                    prompt="Check",
+                    work_dir=str(self.work_a),
+                    sandbox="read-only",
+                    context_summary="",
+                    context_files=[],
+                    resume_session_id=None,
+                    gemini_model="Gemini 4 Neon",
+                    **kwargs,
+                )
+
+        with self.assertRaises(ValueError):
+            self.store.propose(
+                objective="Huge",
+                prompt="A" * (520 * 1024),
+                work_dir=str(self.work_a),
+                model="claude-sonnet-5-5",
+                effort="low",
+                sandbox="read-only",
+                context_summary="",
+                context_files=[],
+                resume_session_id=None,
+                gemini_model="Gemini 4 Neon",
+                provider="claude_agy",
+            )
+
+    def test_claude_stdin_transport_env_scrubbing_settings_and_missing_binary(self):
+        capture_file = self.base / "captured.json"
+        mock_agy = self._write_mock_agy(
+            f"""
+import json, os, sys
+from pathlib import Path
+stdin_raw = sys.stdin.read()
+settings_idx = sys.argv.index("--settings") + 1
+settings_data = json.loads(Path(sys.argv[settings_idx]).read_text(encoding="utf-8"))
+Path({str(capture_file)!r}).write_text(json.dumps({{
+    "argv": sys.argv[1:],
+    "stdin": stdin_raw,
+    "env_keys": sorted(os.environ.keys()),
+    "child_marker": os.environ.get("CODEX_MONITOR_CHILD"),
+    "settings": settings_data,
+    "cwd": os.getcwd(),
+}}), encoding="utf-8")
+cid = "11111111-2222-7333-8444-555555555555"
+model = sys.argv[sys.argv.index("--model") + 1]
+print(json.dumps({{"event":"init","conversation_id":cid,"init":{{"model":model,"cwd":os.getcwd(),"permission_mode":"request-review"}}}}), flush=True)
+print(json.dumps({{"event":"step_update","step_update":{{"conversation_id":cid,"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","duration_seconds":0.12,"tool_info":{{"name":"read_file","parameters":{{"Path":"a.py"}},"output":"10 lines"}}}}}}), flush=True)
+print(json.dumps({{"event":"result","result":{{"conversation_id":cid,"status":"SUCCESS","response":"Audit passed verbatim.\\n","duration_seconds":1.5,"num_turns":1,"usage":{{"input_tokens":10240,"output_tokens":50,"thinking_tokens":12,"cache_read_tokens":21717,"total_tokens":10290}}}}}}), flush=True)
+"""
+        )
+
+        tricky_prompt = '- Leading dash\n/slash-cmd\n{"event":"fake"}\n中文 "quotes" and -\n'
+        rec = self.store.propose(
+            objective="Tricky prompt transport",
+            prompt=tricky_prompt,
+            work_dir=str(self.work_a),
+            model="claude-sonnet-5-5",
+            effort="low",
+            sandbox="read-only",
+            context_summary="",
+            context_files=[],
+            resume_session_id=None,
+            gemini_model="Gemini 4 Neon",
+            provider="claude_agy",
+        )
+
+        # Missing agy binary must fail cleanly WITHOUT changing pending_approval -> running.
+        with patch.dict(os.environ, {"CODEX_MONITOR_AGY_BIN": str(self.base / "nonexistent-agy")}):
+            with self.assertRaises(FileNotFoundError):
+                self.runner.approve(rec["dispatch_id"])
+        self.assertEqual(self.store.record(rec["dispatch_id"])["status"], "pending_approval")
+
+        dirty_env = {
+            "CODEX_MONITOR_AGY_BIN": str(mock_agy),
+            "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9999",
+            "ANTIGRAVITY_CSRF_TOKEN": "secret-csrf",
+            "OPENAI_API_KEY": "sk-secret",
+            "ANTHROPIC_API_KEY": "sk-ant-secret",
+            "GEMINI_API_KEY": "gm-secret",
+            "PLUGIN_ROOT": "/fake/plugin",
+        }
+        with patch.dict(os.environ, dirty_env):
+            started = self.runner.approve(rec["dispatch_id"])
+            self.assertEqual(started["status"], "running")
+            for _ in range(100):
+                cur = self.runner.reconcile(rec["dispatch_id"])
+                if cur["status"] in store_module.TERMINAL:
+                    break
+                time.sleep(0.05)
+
+        final_rec = self.store.index()["records"][rec["dispatch_id"]]
+        self.assertEqual(final_rec["status"], "completed")
+        self.assertEqual(final_rec["final_reply"], "Audit passed verbatim.\n")
+        self.assertEqual(final_rec["tool_count"], 1)
+        self.assertEqual(final_rec["usage"]["input_tokens"], 31957)
+        self.assertEqual(final_rec["usage"]["cached_input_tokens"], 21717)
+        self.assertAlmostEqual(final_rec["usage"]["cache_hit_rate"], 68.0, places=1)
+
+        cap = json.loads(capture_file.read_text(encoding="utf-8"))
+        self.assertNotIn("--print", cap["argv"])
+        self.assertNotIn(tricky_prompt, " ".join(cap["argv"]))
+        self.assertNotIn("--mode", cap["argv"])
+        self.assertNotIn("--dangerously-skip-permissions", cap["argv"])
+        lines = cap["stdin"].splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0]), {"event": "user", "message": {"content": tricky_prompt}})
+        self.assertEqual(cap["child_marker"], "1")
+        for forbidden in ("ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "PLUGIN_ROOT"):
+            self.assertNotIn(forbidden, cap["env_keys"])
+        self.assertEqual(cap["settings"]["useG1Credits"], False)
+        self.assertEqual(cap["settings"]["agentMode"], "")
+        deny = cap["settings"]["permissions"]["deny"]
+        for rule in ("write_file(*)", "command(*)", "unsandboxed(*)", "mcp(*)", "read_url(*)", "execute_url(*)"):
+            self.assertIn(rule, deny)
+
+        # Workspace-write check: passes --mode accept-edits, still denies command/mcp/url.
+        rec_w = self.store.propose(
+            objective="Write check",
+            prompt="Edit one file.",
+            work_dir=str(self.work_a),
+            model="claude-opus-5-5",
+            effort="medium",
+            sandbox="workspace-write",
+            context_summary="",
+            context_files=[],
+            resume_session_id=None,
+            gemini_model="Gemini 4 Neon",
+            provider="claude_agy",
+        )
+        with patch.dict(os.environ, {"CODEX_MONITOR_AGY_BIN": str(mock_agy)}):
+            self.runner.approve(rec_w["dispatch_id"])
+            for _ in range(100):
+                if self.runner.reconcile(rec_w["dispatch_id"])["status"] in store_module.TERMINAL:
+                    break
+                time.sleep(0.05)
+        cap_w = json.loads(capture_file.read_text(encoding="utf-8"))
+        self.assertIn("--mode", cap_w["argv"])
+        self.assertIn("accept-edits", cap_w["argv"])
+        self.assertNotIn("write_file(*)", cap_w["settings"]["permissions"]["deny"])
+        self.assertIn("command(*)", cap_w["settings"]["permissions"]["deny"])
+        self.assertIn("mcp(*)", cap_w["settings"]["permissions"]["deny"])
+
+    def test_claude_terminal_truth_table_resume_isolation_and_cumulative_usage(self):
+        from server.events import classify_claude_terminal, parse_claude_events
+
+        cid = "22222222-3333-7444-8555-666666666666"
+        ev_denied = self.base / "denied.events.jsonl"
+        write_lines(ev_denied, [
+            {"event": "init", "conversation_id": cid, "init": {"model": "claude-sonnet-5-5-low", "cwd": str(self.work_a)}},
+            {"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": "", "num_turns": 1, "denied_actions": [{"action": "write_file", "display_name": "Edit"}]}},
+        ])
+        p_den = parse_claude_events(ev_denied, include_full_response=True)
+        st, reason, msg, warns, _ = classify_claude_terminal(p_den, 0, expected_model="claude-sonnet-5-5-low")
+        self.assertEqual(st, "failed")
+        self.assertEqual(reason, "permission_denied_empty_response")
+        self.assertIn("write_file", msg)
+        self.assertTrue(warns)
+
+        ev_empty = self.base / "empty.events.jsonl"
+        write_lines(ev_empty, [
+            {"event": "init", "conversation_id": cid, "init": {"model": "claude-sonnet-5-5-low", "cwd": str(self.work_a)}},
+            {"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": "   \n", "num_turns": 1}},
+        ])
+        p_emp = parse_claude_events(ev_empty, include_full_response=True)
+        st2, reason2, _, _, _ = classify_claude_terminal(p_emp, 0, expected_model="claude-sonnet-5-5-low")
+        self.assertEqual((st2, reason2), ("failed", "empty_response"))
+
+        ev_mm = self.base / "mm.events.jsonl"
+        write_lines(ev_mm, [
+            {"event": "init", "conversation_id": cid, "init": {"model": "gemini-4-neon-low", "cwd": str(self.work_a)}},
+            {"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": "hi", "num_turns": 1}},
+        ])
+        st3, reason3, _, _, _ = classify_claude_terminal(
+            parse_claude_events(ev_mm, include_full_response=True), 0, expected_model="claude-sonnet-5-5-low"
+        )
+        self.assertEqual((st3, reason3), ("failed", "model_mismatch"))
+
+        mock_agy = self._write_mock_agy(
+            """
+import json, os, sys
+cid = "33333333-4444-7555-8666-777777777777"
+model = sys.argv[sys.argv.index("--model") + 1]
+is_resume = "--resume" in sys.argv
+turn = 2 if is_resume else 1
+usage = (
+    {"input_tokens": 56037, "output_tokens": 82, "thinking_tokens": 10, "cache_read_tokens": 40049, "total_tokens": 56119}
+    if is_resume
+    else {"input_tokens": 32930, "output_tokens": 74, "thinking_tokens": 4, "cache_read_tokens": 30883, "total_tokens": 33004}
+)
+print(json.dumps({"event":"init","conversation_id":cid,"init":{"model":model,"cwd":os.getcwd()}}), flush=True)
+print(json.dumps({"event":"result","result":{"conversation_id":cid,"status":"SUCCESS","response":f"Turn {turn} ok\\n","duration_seconds":50.0 if is_resume else 4.0,"num_turns":turn,"usage":usage}}), flush=True)
+"""
+        )
+        r1 = self.store.propose(
+            objective="Turn 1",
+            prompt="First turn",
+            work_dir=str(self.work_a),
+            model="claude-sonnet-5-5",
+            effort="low",
+            sandbox="read-only",
+            context_summary="",
+            context_files=[],
+            resume_session_id=None,
+            gemini_model="Gemini 4 Neon",
+            provider="claude_agy",
+        )
+        with patch.dict(os.environ, {"CODEX_MONITOR_AGY_BIN": str(mock_agy)}):
+            self.runner.approve(r1["dispatch_id"])
+            for _ in range(100):
+                if self.runner.reconcile(r1["dispatch_id"])["status"] in store_module.TERMINAL:
+                    break
+                time.sleep(0.05)
+
+        t1 = self.store.index()["records"][r1["dispatch_id"]]
+        self.assertEqual(t1["status"], "completed")
+        self.assertEqual(t1["thread_id"], "33333333-4444-7555-8666-777777777777")
+
+        # Cross-engine resume (using Claude UUID under provider="codex") MUST fail.
+        with self.assertRaises(ValueError):
+            self.store.propose(
+                objective="Wrong engine resume",
+                prompt="Try codex on claude uuid",
+                work_dir=str(self.work_a),
+                model="gpt-6-astra",
+                effort="high",
+                sandbox="read-only",
+                context_summary="",
+                context_files=[],
+                resume_session_id=t1["thread_id"],
+                gemini_model="Gemini 4 Neon",
+                provider="codex",
+            )
+
+        # Cross-directory Claude resume MUST fail.
+        with self.assertRaises(ValueError):
+            self.store.propose(
+                objective="Cross dir claude",
+                prompt="Wrong dir",
+                work_dir=str(self.work_b),
+                model="claude-sonnet-5-5",
+                effort="low",
+                sandbox="read-only",
+                context_summary="",
+                context_files=[],
+                resume_session_id=t1["thread_id"],
+                gemini_model="Gemini 4 Neon",
+                provider="claude_agy",
+            )
+
+        # Same-directory Claude resume succeeds and subtracts cumulative raw counters accurately.
+        r2 = self.store.propose(
+            objective="Turn 2",
+            prompt="Second turn",
+            work_dir=str(self.work_a),
+            model="claude-sonnet-5-5",
+            effort="low",
+            sandbox="read-only",
+            context_summary="",
+            context_files=[],
+            resume_session_id=t1["thread_id"],
+            gemini_model="Gemini 4 Neon",
+            provider="claude_agy",
+        )
+        with patch.dict(os.environ, {"CODEX_MONITOR_AGY_BIN": str(mock_agy)}):
+            self.runner.approve(r2["dispatch_id"])
+            for _ in range(100):
+                if self.runner.reconcile(r2["dispatch_id"])["status"] in store_module.TERMINAL:
+                    break
+                time.sleep(0.05)
+
+        idx = self.store.index()
+        u2 = idx["records"][r2["dispatch_id"]]["usage"]
+        self.assertEqual(u2["uncached_input_tokens"], 23107)
+        self.assertEqual(u2["cached_input_tokens"], 9166)
+        self.assertEqual(u2["input_tokens"], 32273)
+        self.assertEqual(u2["output_tokens"], 8)
+        self.assertEqual(u2["reasoning_output_tokens"], 6)
+
+    def test_agy_quota_parser_cache_epoch_sentinel_and_coalescing(self):
+        import threading
+        from server.quota import AgyQuota, parse_agy_usage_json, parse_agy_usage_text
+
+        now = time.time()
+        stamp = iso(now)
+        sample_json = json.dumps({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.5, "reset_time": "2026-12-12T22:12:20Z"},
+                            ],
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.98, "reset_time": "2026-12-10T03:48:37Z"},
+                                {"id": "3p-5h", "window": "5h", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"},
+                            ],
+                        },
+                    ]
+                },
+            },
+        })
+        parsed = parse_agy_usage_json(sample_json, stamp, now)
+        self.assertTrue(parsed["available"])
+        self.assertEqual(parsed["primary"]["window_minutes"], 300)
+        self.assertEqual(parsed["primary"]["remaining_percent"], 100.0)
+        self.assertIsNone(parsed["primary"]["resets_at"])
+        self.assertEqual(parsed["primary"]["reset_state"], "not_started")
+        self.assertEqual(parsed["secondary"]["window_minutes"], 10080)
+        self.assertEqual(parsed["secondary"]["remaining_percent"], 98.0)
+
+        spinner_text = (
+            "\r\x1b[36m⠋ Fetching...\rQuota:\n"
+            "Gemini Models          Weekly Limit Remaining     85%   2026-12-12 17:12 EST\n"
+            "Claude and GPT models  Weekly Limit Remaining     97%   2026-12-09 22:48 EST\n"
+            "Claude and GPT models  Five Hour Limit Remaining  100%  1969-12-31 19:00 EST\n"
+        )
+        pt = parse_agy_usage_text(spinner_text, stamp, now)
+        self.assertTrue(pt["available"])
+        self.assertEqual(pt["primary"]["reset_state"], "not_started")
+        self.assertIsNone(pt["primary"]["resets_at"])
+        self.assertEqual(pt["secondary"]["remaining_percent"], 97.0)
+
+        counter_file = self.base / "usage-count.txt"
+        mock_agy = self._write_mock_agy(
+            f"""
+import time
+from pathlib import Path
+c = Path({str(counter_file)!r})
+n = int(c.read_text()) if c.exists() else 0
+c.write_text(str(n + 1))
+time.sleep(0.2)
+print({sample_json!r})
+"""
+        )
+        aq = AgyQuota(self.store.data_dir)
+        with patch.dict(os.environ, {"CODEX_MONITOR_AGY_BIN": str(mock_agy)}):
+            _ = aq.read_cached()
+            self.assertFalse(counter_file.exists())
+
+            results = []
+            def worker():
+                results.append(aq.refresh_live(force=True))
+
+            t1 = threading.Thread(target=worker)
+            t2 = threading.Thread(target=worker)
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+        self.assertEqual(len(results), 2)
+        self.assertEqual(int(counter_file.read_text()), 1)
+        self.assertTrue(all(r["available"] and r["secondary"]["remaining_percent"] == 98.0 for r in results))
+
+    def test_anti_recursion_child_brake_and_python39_claude_waiter(self):
+        p_srv = subprocess.run(
+            [str(ROOT / "bin/codex-monitor-server")],
+            env={**os.environ, "CODEX_MONITOR_CHILD": "1"},
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(p_srv.returncode, 0)
+        p_hook = subprocess.run(
+            [sys.executable, str(ROOT / "bin/reaudit_stop_hook.py")],
+            input='{"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"continuationActive":false}',
+            env={**os.environ, "CODEX_MONITOR_CHILD": "1"},
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(p_hook.returncode, 0)
+        self.assertEqual(json.loads(p_hook.stdout), {})
+
+        rec = self.store.propose(
+            objective="Waiter 3.9 claude",
+            prompt="Check",
+            work_dir=str(self.work_a),
+            model="claude-sonnet-5-5",
+            effort="low",
+            sandbox="read-only",
+            context_summary="",
+            context_files=[],
+            resume_session_id=None,
+            gemini_model="Gemini 4 Neon",
+            provider="claude_agy",
+        )
+        self.runner.reject(rec["dispatch_id"], "test done")
+        sys_py = "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else sys.executable
+        w = subprocess.run(
+            [sys_py, str(ROOT / "bin/wait_dispatch.py"), rec["dispatch_id"], "--timeout", "0"],
+            env={**os.environ, "CODEX_MONITOR_LOG_DIR": str(self.store.log_dir), "CODEX_MONITOR_SESSIONS_DIR": str(self.store.sessions_dir)},
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(w.returncode, 0, w.stderr)
+        out = json.loads(w.stdout)
+        self.assertEqual(out["provider"], "claude_agy")
+        self.assertEqual(out["status"], "rejected")
+
+    def test_claude_audit_p1_and_p2_closure_regressions(self):
+        from server.claude_agy import build_settings
+        from server.events import classify_claude_terminal, parse_claude_events
+        from server.quota import AgyQuota, _normalize_agy_cached
+
+        # P1-1: Deny lists block sed_file, notebook_edit, search_web, subagents, workflows, schedule, ask_question, and sensitive home config writes.
+        ro_deny = set(build_settings("read-only")["permissions"]["deny"])
+        ww_deny = set(build_settings("workspace-write")["permissions"]["deny"])
+        for rule in (
+            "sed_file(*)",
+            "notebook_edit(*)",
+            "search_web(*)",
+            "invoke_subagent(*)",
+            "define_subagent(*)",
+            "run_workflow(*)",
+            "swarm(*)",
+            "schedule(*)",
+            "ask_question(*)",
+            "call_mcp_tool(*)",
+            "command(*)",
+            "write_file(*)",
+        ):
+            self.assertIn(rule, ro_deny, f"missing from read-only: {rule}")
+        for rule in (
+            "invoke_subagent(*)",
+            "run_workflow(*)",
+            "schedule(*)",
+            "search_web(*)",
+            "write_file(~/.gemini/*)",
+            "write_file(~/.codex/*)",
+            "write_file(~/.ssh/*)",
+        ):
+            self.assertIn(rule, ww_deny, f"missing from workspace-write: {rule}")
+
+        # P1-2: A running fresh Claude dispatch (thread_id=None in JSON, init present in events.jsonl)
+        # cannot be resumed concurrently before it finishes, and active_conversation_conflict detects it!
+        running_cid = "44444444-5555-7666-8777-888888888888"
+        rec_a = self.store.propose(
+            objective="Running fresh Claude",
+            prompt="Analyze slowly",
+            work_dir=str(self.work_a),
+            model="claude-sonnet-5-5",
+            effort="low",
+            sandbox="read-only",
+            context_summary="",
+            context_files=[],
+            resume_session_id=None,
+            gemini_model="Gemini 4 Neon",
+            provider="claude_agy",
+        )
+        self.store._ensure_safe_dir(self.store.claude_dir, create=True)
+        ev_running = self.store.claude_dir / f"claude-reply-20261206-130000-{rec_a['dispatch_id'][:12]}.events.jsonl"
+        write_lines(ev_running, [
+            {"event": "init", "conversation_id": running_cid, "init": {"model": "claude-sonnet-5-5-low", "cwd": str(self.work_a)}},
+        ])
+        rec_a.update(status="running", started_at=iso(), events_file=str(ev_running), thread_id=None)
+        self.store.write_record(rec_a)
+        self.store._index = None
+        # verified_thread_work_dirs must exclude running rounds -> cannot resume yet!
+        self.assertEqual(self.store.verified_thread_work_dirs(running_cid, provider="claude_agy"), [])
+        # active_conversation_conflict must detect live parsed thread_id even when raw record thread_id is None!
+        self.assertEqual(
+            self.store.active_conversation_conflict("claude_agy", running_cid),
+            rec_a["dispatch_id"],
+        )
+
+        # P2-2: Missing init.model fails model_mismatch when expected_model is set.
+        ev_no_model = self.base / "no-model.events.jsonl"
+        write_lines(ev_no_model, [
+            {"event": "init", "conversation_id": running_cid, "init": {"cwd": str(self.work_a)}},
+            {"event": "result", "result": {"conversation_id": running_cid, "status": "SUCCESS", "response": "ok", "num_turns": 1}},
+        ])
+        st_nm, reason_nm, _, _, _ = classify_claude_terminal(
+            parse_claude_events(ev_no_model, include_full_response=True), 0, expected_model="claude-sonnet-5-5-low"
+        )
+        self.assertEqual((st_nm, reason_nm), ("failed", "model_mismatch"))
+
+        # P2-3 & P2-4: Failed resume with wrong thread_id does NOT persist wrong thread_id or overwrite output_file.
+        wrong_cid = "55555555-6666-7777-8888-999999999999"
+        rec_bad = self.store.propose(
+            objective="Bad resume",
+            prompt="Check",
+            work_dir=str(self.work_a),
+            model="claude-sonnet-5-5",
+            effort="low",
+            sandbox="read-only",
+            context_summary="",
+            context_files=[],
+            resume_session_id=None,
+            gemini_model="Gemini 4 Neon",
+            provider="claude_agy",
+        )
+        ev_bad = self.store.claude_dir / f"claude-reply-20261206-130001-{rec_bad['dispatch_id'][:12]}.events.jsonl"
+        out_bad = self.store.claude_dir / f"claude-reply-20261206-130001-{rec_bad['dispatch_id'][:12]}.md"
+        out_bad.write_text("", encoding="utf-8")
+        write_lines(ev_bad, [
+            {"event": "init", "conversation_id": wrong_cid, "init": {"model": "claude-sonnet-5-5-low", "cwd": str(self.work_a)}},
+            {"event": "result", "result": {"conversation_id": wrong_cid, "status": "SUCCESS", "response": "UNTRUSTED OUTPUT", "num_turns": 2}},
+        ])
+        rec_bad.update(
+            status="running",
+            started_at=iso(),
+            resume_session_id=running_cid,
+            events_file=str(ev_bad),
+            output_file=str(out_bad),
+        )
+        self.store.write_record(rec_bad)
+        fin = self.runner._finalize_claude(rec_bad, 0)
+        self.assertEqual(fin["status"], "failed")
+        self.assertEqual(fin["failure_reason"], "resume_thread_mismatch")
+        self.assertIsNone(fin["thread_id"])
+        self.assertEqual(out_bad.read_text(encoding="utf-8"), "")
+
+        # P2-8 & P2-10: AgyQuota.refresh_live recovers cleanly on unexpected exception and epoch cache sets reset_state="not_started".
+        norm_epoch = _normalize_agy_cached(
+            {
+                "available": True,
+                "captured_at": iso(),
+                "primary": {"window_minutes": 300, "remaining_percent": 100.0, "resets_at": 0, "reset_state": "scheduled"},
+            },
+            time.time(),
+        )
+        self.assertIsNone(norm_epoch["primary"]["resets_at"])
+        self.assertEqual(norm_epoch["primary"]["reset_state"], "not_started")
+
+        aq = AgyQuota(self.store.data_dir)
+        with patch.object(aq, "_query_live_once", side_effect=RuntimeError("boom")):
+            err_res = aq.refresh_live(force=True)
+        self.assertIn("Unexpected error", err_res["error"])
+        self.assertFalse(aq._refreshing)
 
 
 if __name__ == "__main__":
