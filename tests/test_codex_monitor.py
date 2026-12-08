@@ -3161,6 +3161,7 @@ time.sleep(30)
                 "codex-monitor-main/server/server.py": b"# new 2.4.0\n",
                 "codex-monitor-main/ui/app.html": b"<html>new 2.4.0</html>",
                 "codex-monitor-main/bin/wait_dispatch.py": b"#!/usr/bin/env python3\nprint('ok')\n",
+                "codex-monitor-main/skills/codex-delegate/SKILL.md": b"# skill 2.4.0\n",
             }
             for name, content in files.items():
                 info = tarfile.TarInfo(name)
@@ -3172,6 +3173,12 @@ time.sleep(30)
         self.assertEqual((inst["previous_version"], inst["new_version"]), ("2.3.0", "2.4.0"))
         self.assertEqual((plug / "server" / "server.py").read_text(encoding="utf-8"), "# new 2.4.0\n")
         self.assertTrue(os.access(plug / "bin" / "wait_dispatch.py", os.X_OK))
+        # Personal install without bundled skills/ stays clean; external install with skills/ gets updated!
+        self.assertFalse((plug / "skills").exists())
+        (plug / "skills" / "codex-delegate").mkdir(parents=True)
+        (plug / "skills" / "codex-delegate" / "SKILL.md").write_text("# old skill\n", encoding="utf-8")
+        install_update(plug, data_dir, downloader=lambda *_: good_buf.getvalue())
+        self.assertEqual((plug / "skills" / "codex-delegate" / "SKILL.md").read_text(encoding="utf-8"), "# skill 2.4.0\n")
 
     def _write_mock_claude_cli(self, body: str) -> Path:
         exe = self.base / "mock-claude"

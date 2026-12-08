@@ -129,9 +129,17 @@ const other = { ...summary, session_key:'session/second-id', project_name:'Websi
 const state = { fingerprint:'a', updated_at:'',
   pending_dispatches: inlineSafety || paneCross ? [{ ...otherRound, session_key: otherDetail.session_key, project_name: 'Website project', context_summary: '', gemini_model: 'Gemini', created_at: '' }] : [],
   available_models:[],
-  projects: [summary, other].map(session => ({project_name:session.project_name, work_dir:session.work_dir,
+  projects: [summary, other].map((session, idx) => ({project_name:session.project_name, work_dir:session.work_dir,
     sessions:[session], session_count:1, pending_count:Number(session.has_pending_approval),
-    running_count:Number(session.status === 'running')})),
+    running_count:Number(session.status === 'running'),
+    ...(geminiGlobal && idx === 0 ? {
+      usage_by_provider: {
+        codex: { total_tokens: 80_620_000, output_tokens: 400_000, cache_hit_rate: 97, round_count: 10 },
+        claude_agy: { total_tokens: 12_120_000, output_tokens: 90_000, cache_hit_rate: 86, round_count: 3 },
+        gemini_agy: { total_tokens: 5_000_000, output_tokens: 45_000, cache_hit_rate: 92, round_count: 2 },
+        claude_cli: { total_tokens: 18_030_000, output_tokens: 120_000, cache_hit_rate: 96, round_count: 4 },
+      },
+    } : {})})),
   ...(pane ? {} : {quota}),
   ...(claudeGlobal || claudeInline || claudeCliGlobal || claudeCliInline || geminiGlobal || geminiInline ? {
     quota_by_provider: {
@@ -434,6 +442,9 @@ if (geminiGlobal) {
   await until(() => timeline.innerHTML.includes('Gemini 剩余额度'));
   assert.match(timeline.innerHTML, /Google 订阅 · 共享主对话池/);
   assert.match(timeline.innerHTML, /刷新 Gemini/);
+  assert.match(timeline.innerHTML, /class="cm-project-usage-sum">115\.77M<\/strong>/);
+  assert.match(timeline.innerHTML, /class="cm-project-usage-engine">Codex 80\.62M（缓存 97%）<\/span>/);
+  assert.match(timeline.innerHTML, /class="cm-project-usage-engine">Gemini 5\.00M（缓存 92%）<\/span>/);
   click('refresh-quota', {provider: 'gemini_agy'});
   await until(() => element('.cm-toast').textContent === 'Gemini 额度已实时校准');
   assert.equal(calls('app_refresh_quota').at(-1).params.arguments.provider, 'gemini_agy');

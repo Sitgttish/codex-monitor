@@ -1681,15 +1681,19 @@ export class MonitorView {
                   return `
                     <div class="cm-project-usage-row">
                       <div class="cm-project-usage-top">
-                        <span class="cm-project-usage-name">${escapeHtml(p.project_name)} <span class="cm-project-usage-rounds">(${totalRounds}轮)</span></span>
-                        <span class="cm-project-usage-nums">
-                          <strong>${formatTokens(combinedTokens)}</strong>
-                          <span>· ${detailParts.join(' · ')}</span>
-                        </span>
+                        <span class="cm-project-usage-name" title="${escapeHtml(p.project_name)}">${escapeHtml(p.project_name)} <span class="cm-project-usage-rounds">(${totalRounds}轮)</span></span>
+                        <strong class="cm-project-usage-sum">${formatTokens(combinedTokens)}</strong>
                       </div>
                       <div class="cm-project-usage-track">
                         <div class="cm-project-usage-fill" style="width:${share}%"></div>
                       </div>
+                      ${
+                        detailParts.length > 0
+                          ? `<div class="cm-project-usage-nums">${detailParts
+                              .map((part) => `<span class="cm-project-usage-engine">${escapeHtml(part)}</span>`)
+                              .join('<span class="cm-project-usage-sep">·</span>')}</div>`
+                          : ''
+                      }
                     </div>
                   `;
                 })
@@ -2120,8 +2124,12 @@ export class MonitorView {
     const targetName = providerName(prov);
     const switchedProv = prov !== origProv;
     const busy = this.busyDispatches.has(round.dispatch_id);
-    const claudeModels: ModelOption[] = this.listState?.available_models_by_provider?.claude_agy?.length
-      ? this.listState.available_models_by_provider.claude_agy
+    const claudeModelsFromState = this.listState?.available_models_by_provider?.claude_agy;
+    const claudeProviderMeta = this.listState?.providers?.find((p) => p.id === 'claude_agy');
+    const claudeEnabled = claudeProviderMeta ? claudeProviderMeta.available : true;
+    const showClaudeGroup = Boolean((claudeEnabled && (claudeModelsFromState?.length || !claudeProviderMeta)) || isClaudeAgy);
+    const claudeModels: ModelOption[] = claudeModelsFromState?.length
+      ? claudeModelsFromState
       : CLAUDE_FALLBACK_MODELS;
     const geminiModelsFromState = this.listState?.available_models_by_provider?.gemini_agy;
     const geminiProviderMeta = this.listState?.providers?.find((p) => p.id === 'gemini_agy');
@@ -2184,7 +2192,9 @@ export class MonitorView {
       ...(showClaudeCliGroup
         ? [`<optgroup label="Claude 订阅 · 官方 CLI (Fable/Opus/Sonnet)">${claudeCliOptionsHtml}</optgroup>`]
         : []),
-      `<optgroup label="Google 订阅 · Claude">${claudeOptionsHtml}</optgroup>`,
+      ...(showClaudeGroup
+        ? [`<optgroup label="Google 订阅 · Claude">${claudeOptionsHtml}</optgroup>`]
+        : []),
       `<optgroup label="ChatGPT Pro · Codex (GPT-6)">${codexOptionsHtml}</optgroup>`,
     ].join('');
 

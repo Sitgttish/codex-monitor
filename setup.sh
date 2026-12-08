@@ -308,9 +308,30 @@ for candidate in \
 done
 
 if [[ -n "$AGY_BIN" ]]; then
-  echo "[✓] 检测到可选 Antigravity CLI (Claude 双引擎就绪): ${AGY_BIN}"
+  echo "[✓] 检测到 Antigravity CLI (Google 订阅 Gemini Carbon + Claude 多引擎就绪): ${AGY_BIN}"
 else
-  echo "[i] 未检测到 agy CLI（可选：如想启用 Google 订阅 Claude 派单，安装并登录 agy 即可；不影响 Codex 使用）"
+  echo "[!] 强烈推荐安装 Antigravity 官方 CLI (agy)，零额外成本解锁 Google 订阅 Gemini Carbon + Claude 跨族协同："
+  echo "    curl -fsSL https://antigravity.google/cli/install.sh | bash"
+  echo "    （安装后在终端运行一次 agy 完成 Google 登录即可；未安装时插件会自动回退为纯 Codex 模式）"
+fi
+
+CLAUDE_BIN=""
+for candidate in \
+  "${CODEX_MONITOR_CLAUDE_BIN:-}" \
+  "$(command -v claude 2>/dev/null || true)" \
+  "${HOME}/.local/bin/claude" \
+  "/opt/homebrew/bin/claude" \
+  "/usr/local/bin/claude"; do
+  if [[ -n "$candidate" && -x "$candidate" ]]; then
+    CLAUDE_BIN="$candidate"
+    break
+  fi
+done
+
+if [[ -n "$CLAUDE_BIN" ]]; then
+  echo "[✓] 检测到可选官方 Claude Code CLI (claude_cli 引擎就绪): ${CLAUDE_BIN}"
+else
+  echo "[i] 未检测到官方 Claude Code CLI（可选：如有 Anthropic 订阅可安装 claude，未安装时自动跳过）"
 fi
 
 echo ""

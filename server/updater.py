@@ -332,6 +332,8 @@ def install_update(
             src_d = extracted_root / dname
             if src_d.is_dir():
                 _sync_dir(src_d, plugin_root / dname)
+        if (plugin_root / "skills").is_dir() and (extracted_root / "skills").is_dir():
+            _sync_dir(extracted_root / "skills", plugin_root / "skills")
 
         bin_dir = plugin_root / "bin"
         if bin_dir.is_dir():

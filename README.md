@@ -52,10 +52,10 @@
 
 ## 前置条件
 
-安装前请确认本机满足以下 3 项（**不需要 Node.js**）：
+安装前请确认本机满足以下条件（**使用期不需要 Node.js**）：
 
 1. **已安装 Antigravity**。
-2. **已安装并登录 OpenAI Codex CLI**：
+2. **已安装并登录 OpenAI Codex CLI**（核心引擎）：
    ```bash
    # 安装 Codex CLI（任选一种：npm / Homebrew / macOS Codex.app 或 ChatGPT.app）
    npm i -g @openai/codex
@@ -67,6 +67,16 @@
 3. **Python 3.10 及以上版本**（仅 MCP 服务端本体需要，用于创建插件独立的 `.venv` 虚拟环境，不会污染全局 Python）：
    - 官方 `mcp>=1.26.0` SDK 硬性要求 Python 3.10+，推荐用 Homebrew 安装 `brew install python@3.12`（或 `uv` / `miniconda`），`setup.sh` 会自动建好 `.venv`。
    - **关于 macOS 系统自带的 Python 3.9**：后台等待脚本 `bin/wait_dispatch.py` 与 Stop Hook `bin/reaudit_stop_hook.py`（及其依赖的后端核心模块）均已专门**向下兼容 Python 3.9**，无需修改系统自带 `/usr/bin/python3` 即可在终端/沙箱直接运行。
+4. **（强烈推荐）安装并登录 Antigravity 官方 CLI `agy`**：
+   - 无需购买任何额外订阅，直接复用你当前的 Antigravity（Google）账号，即可在插件中免费解锁 **Google 订阅 Gemini（Carbon / Hydrogen / Neon，深度只读诊断与跨族审查）** 与 **Google 订阅 Claude（Opus / Sonnet 5.5）**，并开启自动省额路由，替 Codex 分担消耗：
+   ```bash
+   # macOS / Linux 官方一键安装 agy CLI
+   curl -fsSL https://antigravity.google/cli/install.sh | bash
+
+   # 首次运行完成 Google 账号浏览器授权（登录成功后退出即可，或执行 agy usage 查看双池剩余额度）
+   agy
+   ```
+   > **优雅降级说明**：若暂不安装 `agy`，或本机未安装可选的官方 Anthropic Claude Code CLI（`claude`），插件会自动隐藏未就绪的引擎并 100% 回退至纯 Codex 模式，绝不会报错。
 
 ---
 
@@ -74,7 +84,7 @@
 
 ### 🤖 方式一：复制一段 Prompt 让 Antigravity 一键自动安装（最推荐）
 
-直接把下面这段话原封不动粘贴到 **Antigravity** 对话框里发送即可，Agent 会自动完成拉取、建虚拟环境、装依赖、检查 Codex CLI 和验证插件：
+直接把下面这段话原封不动粘贴到 **Antigravity** 对话框里发送即可，Agent 会自动完成拉取、建虚拟环境、装依赖、检查 Codex CLI、并主动协助配置 `agy` CLI 多引擎联动：
 
 ```text
 请帮我安装 Antigravity 原生插件 Codex Monitor（仓库：https://github.com/Sitgttish/codex-monitor）：
@@ -85,8 +95,16 @@
    - 若已是该仓库，则先 git pull 更新到最新。
 3. 在 ~/.gemini/config/plugins/codex-monitor 下执行 ./setup.sh，自动创建隔离的 Python 3.10+ .venv 并安装 mcp 与 psutil（不要污染系统全局 Python；如缺少 Python 3.10+，请协助安装或提示我最简安装命令）。
 4. 重要：不要手动修改 ~/.gemini/config/config.json 或全局 mcp_config.json——Antigravity 会自动发现 ~/.gemini/config/plugins/codex-monitor/ 下的插件与内置 Skill。
-5. 检查本机是否已安装 codex CLI 以及是否存在 ~/.codex/auth.json（未安装或未登录时提示我执行 npm i -g @openai/codex 与 codex login，不要私自发起 Codex 调用）。
-6. 安装完成后验证插件已生效（如果是更新旧版，提醒我在 MCP Servers 中刷新 codex-monitor_monitor），给我一个 [Codex Monitor](customization://codex-monitor) 管理入口链接并简短汇报结果。
+5. 检查并协助安装 / 登录 OpenAI Codex CLI（核心引擎）：
+   - 检查本机是否已安装 codex CLI（若未安装，询问我后可帮我执行 `npm i -g @openai/codex`）；
+   - 执行 `codex login status`（或检查 `~/.codex/auth.json`）确认登录状态：若尚未登录，经我同意后请直接在沙箱外运行 `codex login` 自动帮我拉起浏览器完成 ChatGPT 网页登录（切勿私自发起付费 Codex 对话调用）。
+6. 主动检查并协助安装 / 登录 Antigravity 官方 CLI（agy）：
+   - 检查本机是否已安装 agy（检查 PATH 与 `~/.local/bin/agy`）；
+   - 若尚未安装 agy：请主动向我推荐并询问是否现在帮我执行官方安装脚本 `curl -fsSL https://antigravity.google/cli/install.sh | bash`（向我说明装好后可零额外成本复用当前 Antigravity Google 账号，解锁 Gemini 4 Carbon 深度诊断 + Google 订阅 Claude 跨家族互审与自动省额路由；经我同意后直接安装）；
+   - 安装就绪后，执行一次 0-Token 的 `~/.local/bin/agy usage`（或 `agy usage`，切勿带 `-p` 发起对话）检测登录状态：
+     * 若提示未登录（`Please sign in`）：注意 `agy` 首次登录是交互式 TUI 菜单（需真实 TTY 按回车选 `1. Google OAuth`），**切勿在无 TTY 的后台命令工具里直接裸跑 `agy` 以免卡死**；在 macOS 上请经我同意后执行 `osascript -e 'tell application "Terminal" to activate' -e 'tell application "Terminal" to do script "~/.local/bin/agy"'` 自动帮我弹出系统终端窗口拉起登录（Linux 则提示我在内置终端面板运行 `agy`），告诉我只需按一下回车并在浏览器点击 Google 授权，等我回复「登好了」后再跑一次 `agy usage` 验证额度就绪。
+   - 顺带静默检查可选的官方 Claude Code CLI（`claude`）是否存在，有则在汇报中说明已就绪，没有无需催装。
+7. 安装完成后验证插件已生效（如果是更新旧版，提醒我在 MCP Servers 中刷新 codex-monitor_monitor），给我一个 [Codex Monitor](customization://codex-monitor) 管理入口链接并简短汇报各引擎就绪状态。
 ```
 
 ---
@@ -174,6 +192,8 @@ codex-monitor/
   - 若本机同时装有多个 Python，可手动指定：`CODEX_MONITOR_PYTHON=/opt/homebrew/bin/python3.12 ./setup.sh`。
 - **提示 `Codex CLI executable unavailable`**
   - 确认终端里能直接运行 `codex --version`。如果安装在非标准路径，可设置环境变量 `CODEX_MONITOR_CODEX_BIN=/path/to/codex`。
+- **提示 `Antigravity CLI (agy) executable unavailable` 或未显示 Google 订阅 Gemini / Claude 额度**
+  - 运行官方一键脚本安装：`curl -fsSL https://antigravity.google/cli/install.sh | bash`（默认装在 `~/.local/bin/agy`），随后在终端运行一次 `agy` 完成 Google 账号登录，并在面板点击「刷新 Gemini / 刷新 Claude」校准；非标准路径可设 `CODEX_MONITOR_AGY_BIN=/path/to/agy`。
 - **顶部额度条显示不可用**
   - 先确保已用 `codex login` 登录 ChatGPT 订阅账号并至少执行过一次任务，或在面板点击「刷新额度」触发 `codex app-server` 实时校准。
 - **更新代码后界面还是旧版**
