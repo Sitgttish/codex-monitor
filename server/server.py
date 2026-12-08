@@ -1,4 +1,4 @@
-"""Antigravity stdio MCP server for the dual-engine Codex + Claude (agy) monitor."""
+"""Antigravity stdio MCP server for the 4-engine Codex + Claude (agy) + Official Claude CLI + Gemini (agy) monitor."""
 
 import argparse
 import asyncio
@@ -14,16 +14,36 @@ from mcp.server.fastmcp import FastMCP
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from server.claude_agy import (
+    DEFAULT_GEMINI_AGY_MODEL,
     PROVIDER_CLAUDE_AGY,
+    PROVIDER_CLAUDE_CLI,
     PROVIDER_CODEX,
+    PROVIDER_GEMINI_AGY,
     agy_available,
     normalize_provider,
     provider_display_name,
+    provider_family,
+    validate_claude_options,
+    validate_gemini_options,
+)
+from server.claude_cli import (
+    DEFAULT_CLAUDE_CLI_MODEL,
+    claude_cli_available,
+    contains_cjk,
+    validate_claude_cli_options,
 )
 from server.events import clip
-from server.routing import normalize_task_tier, recommend_route
+from server.routing import (
+    AUDIT_TIERS,
+    gemini_quota_admissible,
+    is_audit_tier,
+    normalize_authors,
+    normalize_task_tier,
+    recommend_route,
+    resolve_audit_policy,
+)
 from server.runner import Runner
-from server.store import Store, pick
+from server.store import Store, pick, validate_options
 from server.updater import check_for_update, install_update
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -115,6 +135,10 @@ def create_server(store=None):
                     thread_key = idx["aliases"].get(("thread", PROVIDER_CODEX, thread_id))
                 elif thread_id in idx["threads_by_provider"].get(PROVIDER_CLAUDE_AGY, set()):
                     thread_key = idx["aliases"].get(("thread", PROVIDER_CLAUDE_AGY, thread_id))
+                elif thread_id in idx["threads_by_provider"].get(PROVIDER_GEMINI_AGY, set()):
+                    thread_key = idx["aliases"].get(("thread", PROVIDER_GEMINI_AGY, thread_id))
+                elif thread_id in idx["threads_by_provider"].get(PROVIDER_CLAUDE_CLI, set()):
+                    thread_key = idx["aliases"].get(("thread", PROVIDER_CLAUDE_CLI, thread_id))
                 else:
                     raise ValueError("Gemini thread not found")
         dispatch_key = idx["aliases"].get(dispatch_id) if dispatch_id else None
@@ -140,61 +164,204 @@ def create_server(store=None):
         if not resume_session_id:
             return None
         idx = store.index()
+        if resume_session_id in idx["threads_by_provider"].get(PROVIDER_CLAUDE_CLI, set()):
+            return PROVIDER_CLAUDE_CLI
+        if resume_session_id in idx["threads_by_provider"].get(PROVIDER_GEMINI_AGY, set()):
+            return PROVIDER_GEMINI_AGY
         if resume_session_id in idx["threads_by_provider"].get(PROVIDER_CLAUDE_AGY, set()):
             return PROVIDER_CLAUDE_AGY
         if resume_session_id in idx["threads_by_provider"].get(PROVIDER_CODEX, set()):
             return PROVIDER_CODEX
         return None
 
+    async def _read_gemini_quota_for_routing(wants_live: bool = False) -> dict:
+        snap = store.gemini_quota.read_cached()
+        if (
+            wants_live
+            and agy_available()
+            and os.getenv("CODEX_MONITOR_SKIP_LIVE_GEMINI_QUOTA_CHECK") != "1"
+            and (not snap.get("available") or snap.get("stale"))
+        ):
+            snap = await asyncio.to_thread(store.gemini_quota.refresh_live)
+        return snap
+
     @mcp.tool(title="Recommend Dispatch Route")
-    def recommend_dispatch_route(
+    async def recommend_dispatch_route(
         task_tier: str = "routine_audit",
         resume_session_id: str | None = None,
+        authored_by: str | None = None,
     ) -> types.CallToolResult:
-        """Read live cached Codex + Google Claude quota and return the recommended engine/model/effort (0 quota)."""
+        """Read live/cached Codex + Official Claude CLI + Google Claude + Google Gemini quota and return the recommended route (0 quota)."""
+        norm_tier, eff_authors, _, _ = resolve_audit_policy(task_tier, authored_by)
+        wants_live_gem = norm_tier == "carbon_deep_dive" or (
+            norm_tier in AUDIT_TIERS and "gemini" not in eff_authors
+        )
         codex_q = store.quota.read_cached_or_rollout()
         claude_q = store.claude_quota.read_cached()
+        gemini_q = await _read_gemini_quota_for_routing(wants_live=wants_live_gem)
+        claude_cli_q = store.claude_cli_quota.read_cached()
         route = recommend_route(
             task_tier,
             codex_quota=codex_q,
             claude_quota=claude_q,
             claude_available=agy_available(),
+            claude_cli_quota=claude_cli_q,
+            claude_cli_available=claude_cli_available(),
+            gemini_quota=gemini_q,
+            gemini_available=agy_available(),
+            authored_by=authored_by,
             resume_session_id=resume_session_id,
             resume_provider=_resolve_resume_provider(resume_session_id),
         )
         return result(route, json.dumps(route, ensure_ascii=False))
 
     @mcp.tool(meta=OFFER, title="Offer Dispatch Prompt")
-    def offer_dispatch_prompt(
+    async def offer_dispatch_prompt(
         summary: str,
         task_tier: str = "routine_audit",
         work_dir: str = "",
         resume_session_id: str | None = None,
         context_hint: str = "",
+        authored_by: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        sandbox: str | None = None,
     ) -> types.CallToolResult:
         """Render a compact, non-blocking inline ✓ / ✕ confirmation bar in chat (0 quota, no disk writes).
 
         The user can freely keep chatting and ask follow-up questions before clicking ✓ (pop approval card)
-        or ✕ (skip this round). Always end the turn immediately after calling this tool so the mini-bar stays visible.
+        or ✕ (skip this round). Pass explicit `provider` / `model` / `effort` / `sandbox` when a specific
+        engine is desired so the offer bar matches the actual approval card 1:1. Always end the turn
+        immediately after calling this tool so the mini-bar stays visible.
         """
+        norm_tier, eff_authors, req_indep, _ = resolve_audit_policy(task_tier, authored_by)
+        explicit_prov = (
+            normalize_provider(provider)
+            if isinstance(provider, str) and provider.strip() and provider.strip().lower() != "auto"
+            else None
+        )
+        explicit_model = (
+            model.strip()
+            if isinstance(model, str) and model.strip() and model.strip().lower() != "auto"
+            else None
+        )
+        explicit_effort = effort.strip().lower() if isinstance(effort, str) and effort.strip() else None
+        explicit_sandbox = sandbox.strip() if isinstance(sandbox, str) and sandbox.strip() else None
+
+        wants_live_gem = (
+            norm_tier == "carbon_deep_dive"
+            or explicit_prov == PROVIDER_GEMINI_AGY
+            or (norm_tier in AUDIT_TIERS and "gemini" not in eff_authors)
+        )
         codex_q = store.quota.read_cached_or_rollout()
         claude_q = store.claude_quota.read_cached()
+        gemini_q = await _read_gemini_quota_for_routing(wants_live=wants_live_gem)
+        claude_cli_q = store.claude_cli_quota.read_cached()
+        resume_prov = _resolve_resume_provider(resume_session_id)
         route = recommend_route(
             task_tier,
             codex_quota=codex_q,
             claude_quota=claude_q,
             claude_available=agy_available(),
+            claude_cli_quota=claude_cli_q,
+            claude_cli_available=claude_cli_available(),
+            gemini_quota=gemini_q,
+            gemini_available=agy_available(),
+            authored_by=authored_by,
             resume_session_id=resume_session_id,
-            resume_provider=_resolve_resume_provider(resume_session_id),
+            resume_provider=resume_prov,
         )
+
+        # Allow callers to pin a specific provider/model/effort/sandbox on the offer bar
+        # so the mini-bar never disagrees with the subsequent propose_codex_dispatch card.
+        if explicit_prov or explicit_model or explicit_effort or explicit_sandbox:
+            eff_prov = explicit_prov or route["provider"]
+            if req_indep and eff_authors and provider_family(eff_prov) in eff_authors:
+                raise ValueError(
+                    f"跨家族防自审拦截：原作者包含 {', '.join(eff_authors)}，"
+                    f"不能指定同家族引擎 {eff_prov}（{provider_family(eff_prov)}）发起审查。"
+                )
+            if explicit_model:
+                eff_model = explicit_model
+            elif eff_prov == route["provider"]:
+                eff_model = route["model"]
+            elif eff_prov == PROVIDER_CLAUDE_CLI:
+                eff_model = "claude-opus-5-5" if route["task_tier"] in ("routine_audit", "closure_reaudit") else DEFAULT_CLAUDE_CLI_MODEL
+            elif eff_prov == PROVIDER_CLAUDE_AGY:
+                eff_model = "claude-opus-5-5"
+            elif eff_prov == PROVIDER_GEMINI_AGY:
+                eff_model = DEFAULT_GEMINI_AGY_MODEL
+            else:
+                eff_model = "gpt-6.2-sol" if route["task_tier"] == "closure_reaudit" else "gpt-6.2-astra"
+
+            eff_effort = explicit_effort or route["effort"]
+            if eff_prov in (PROVIDER_CLAUDE_AGY, PROVIDER_CLAUDE_CLI, PROVIDER_GEMINI_AGY) and eff_effort == "ultra":
+                eff_effort = "high"
+            if eff_prov == PROVIDER_CLAUDE_AGY and eff_effort in ("xhigh", "max"):
+                eff_effort = "high"
+            if eff_prov == PROVIDER_GEMINI_AGY:
+                if eff_effort == "max" or (eff_model == "gemini-4-carbon" and eff_effort == "xhigh"):
+                    eff_effort = "high"
+            if eff_prov == PROVIDER_CODEX and eff_effort == "max":
+                eff_effort = "xhigh"
+            eff_sandbox = explicit_sandbox or route["sandbox"]
+
+            if eff_prov == PROVIDER_CLAUDE_CLI:
+                eff_model, _, eff_effort, eff_sandbox = validate_claude_cli_options(eff_model, eff_effort, eff_sandbox, False)
+            elif eff_prov == PROVIDER_CLAUDE_AGY:
+                eff_model, eff_effort, _ = validate_claude_options(eff_model, eff_effort, eff_sandbox, False)
+            elif eff_prov == PROVIDER_GEMINI_AGY:
+                eff_model, eff_effort, _ = validate_gemini_options(eff_model, eff_effort, eff_sandbox, False)
+                if os.getenv("CODEX_MONITOR_SKIP_LIVE_GEMINI_QUOTA_CHECK") != "1":
+                    gem_ok_ov, gem_reason_ov, _ = gemini_quota_admissible(
+                        gemini_q, is_write=False, require_fresh=True
+                    )
+                    if not gem_ok_ov:
+                        raise ValueError(f"Gemini 额度保护熔断，已阻止弹出派单建议：{gem_reason_ov}")
+            else:
+                validate_options(eff_model, eff_effort, eff_sandbox, False, provider=PROVIDER_CODEX)
+
+            # N2: Only an explicit provider pin turns a non-launchable human-review route into a launchable offer.
+            eff_indep = bool(route.get("independent_reviewer_available", True)) or (explicit_prov is not None)
+            preserved_advisory = (
+                route.get("advisory", "")
+                if (not eff_indep or "未显式提供 authored_by" in str(route.get("advisory") or ""))
+                else ""
+            )
+            route = dict(
+                route,
+                provider=eff_prov,
+                model=eff_model,
+                effort=eff_effort,
+                sandbox=eff_sandbox,
+                independent_reviewer_available=eff_indep,
+                advisory=preserved_advisory,
+                clear_resume=bool(resume_session_id and resume_prov and resume_prov != eff_prov),
+                routing_reason=(
+                    f"{route['task_tier_label']} · 已按指定选用 {provider_display_name(eff_prov)} / {eff_model} ({eff_effort}, {eff_sandbox})，Fast 关"
+                    if eff_indep
+                    else route["routing_reason"]
+                ),
+            )
+
+        needs_human = not route.get("independent_reviewer_available", True)
+        surface_mode = "human_review" if needs_human else "offer"
         payload = dict(
-            surface="offer",
+            surface=surface_mode,
             summary=clip(summary, 320),
             work_dir=clip(work_dir, 256),
             resume_session_id=None if route["clear_resume"] else resume_session_id,
             context_hint=clip(context_hint, 200),
             **route,
         )
+        if needs_human:
+            return result(
+                payload,
+                f"Human-review notice rendered ({route['task_tier_label']}): "
+                f"{route.get('advisory') or route['routing_reason']}. "
+                "No launchable independent dispatch is available; do not call propose_codex_dispatch.",
+            )
         return result(
             payload,
             f"Non-blocking dispatch offer bar rendered ({route['task_tier_label']} -> "
@@ -203,13 +370,13 @@ def create_server(store=None):
         )
 
     @mcp.tool(meta=INLINE, title="Propose Codex Dispatch")
-    def propose_codex_dispatch(
+    async def propose_codex_dispatch(
         objective: str,
         prompt: str,
         work_dir: str,
         model: str = "gpt-6-astra",
         effort: str = "high",
-        sandbox: str = "read-only",
+        sandbox: str | None = None,
         context_summary: str = "",
         context_files: list[str] | None = None,
         resume_session_id: str | None = None,
@@ -220,32 +387,50 @@ def create_server(store=None):
         provider: str = PROVIDER_CODEX,
         task_tier: str | None = None,
         routing_reason: str = "",
+        authored_by: str | None = None,
     ) -> types.CallToolResult:
         """Prepare a 0-quota proposal for explicit user approval in Codex Monitor.
 
         Supports `provider="codex"` (default, OpenAI GPT-6 via ChatGPT Pro),
-        `provider="claude_agy"` (Claude Opus 5.5 / Sonnet 5.5 via Google subscription
-        `agy` CLI), or quota-aware auto-routing via `task_tier`
-        (`routine_audit` | `closure_reaudit` | `heavy_impl` | `final_signoff`) with
-        `provider="auto"` or `model="auto"` (or schema defaults).
+        `provider="claude_cli"` (Claude Fable 5.2 / Opus 5.5 / Sonnet 5.5 via official `claude` CLI),
+        `provider="claude_agy"` (Claude Opus/Sonnet 5.5 via Google subscription `agy` CLI),
+        `provider="gemini_agy"` (Gemini 4 Carbon / Hydrogen / Neon via Google subscription `agy` CLI, Phase 1 read-only),
+        or quota-aware 7-tier cross-family auto-routing via `task_tier`
+        (`carbon_deep_dive` | `routine_audit` | `closure_reaudit` | `critical_review` |
+         `fullstack_refactor` | `frontend_visual_debug` | `heavy_impl`; legacy aliases
+         `db_security_schema` and `final_signoff` map to `critical_review`) with optional
+        `authored_by` (`gemini` | `codex` | `claude`, or comma-separated family list).
         """
-        norm_tier = normalize_task_tier(task_tier)
+        norm_tier, eff_authors, req_indep, _ = resolve_audit_policy(task_tier, authored_by)
         eff_provider = provider
         eff_model = model
         eff_effort = effort
-        eff_sandbox = sandbox
+        eff_sandbox = sandbox if sandbox is not None else "read-only"
         eff_fast = fast_mode
         eff_resume = resume_session_id
         eff_reason = routing_reason
+        gemini_q = None
 
         if norm_tier is not None:
+            wants_live_gem = (
+                norm_tier == "carbon_deep_dive"
+                or str(provider).strip() == PROVIDER_GEMINI_AGY
+                or (norm_tier in AUDIT_TIERS and "gemini" not in eff_authors)
+            )
             codex_q = store.quota.read_cached_or_rollout()
             claude_q = store.claude_quota.read_cached()
+            gemini_q = await _read_gemini_quota_for_routing(wants_live=wants_live_gem)
+            claude_cli_q = store.claude_cli_quota.read_cached()
             route = recommend_route(
-                norm_tier,
+                task_tier or norm_tier,
                 codex_quota=codex_q,
                 claude_quota=claude_q,
                 claude_available=agy_available(),
+                claude_cli_quota=claude_cli_q,
+                claude_cli_available=claude_cli_available(),
+                gemini_quota=gemini_q,
+                gemini_available=agy_available(),
+                authored_by=authored_by,
                 resume_session_id=resume_session_id,
                 resume_provider=_resolve_resume_provider(resume_session_id),
             )
@@ -255,15 +440,40 @@ def create_server(store=None):
                 or (provider == PROVIDER_CODEX and model == "gpt-6-astra")
             )
             if wants_auto:
+                if not route.get("independent_reviewer_available", True):
+                    raise ValueError(
+                        route.get("advisory")
+                        or "无可用独立异族审稿引擎：请人工复核或等待外部额度重置后再发起派单。"
+                    )
                 eff_provider = route["provider"]
                 eff_model = route["model"]
                 eff_effort = route["effort"]
-                eff_sandbox = route["sandbox"] if sandbox == "read-only" else sandbox
+                # Only apply tier's default sandbox if the caller did NOT pass an explicit sandbox.
+                eff_sandbox = route["sandbox"] if sandbox is None else sandbox
                 eff_fast = False if not fast_mode else (fast_mode if eff_provider == PROVIDER_CODEX else False)
                 if route["clear_resume"]:
                     eff_resume = None
-            if not eff_reason:
-                eff_reason = route["routing_reason"]
+                if not eff_reason:
+                    eff_reason = route["routing_reason"]
+                if route.get("advisory") and route["advisory"] not in eff_reason:
+                    eff_reason = f"{eff_reason} · 提醒：{route['advisory']}" if eff_reason else route["advisory"]
+        if eff_provider == PROVIDER_CLAUDE_CLI and eff_model == "gpt-6-astra":
+            eff_model = DEFAULT_CLAUDE_CLI_MODEL
+        if eff_provider == PROVIDER_GEMINI_AGY and eff_model == "gpt-6-astra":
+            eff_model = DEFAULT_GEMINI_AGY_MODEL
+
+        if eff_provider == PROVIDER_GEMINI_AGY and os.getenv("CODEX_MONITOR_SKIP_LIVE_GEMINI_QUOTA_CHECK") != "1":
+            if gemini_q is None:
+                gemini_q = await _read_gemini_quota_for_routing(wants_live=True)
+            gem_ok_prop, gem_reason_prop, _ = gemini_quota_admissible(
+                gemini_q, is_write=False, require_fresh=True
+            )
+            if not gem_ok_prop:
+                raise ValueError(f"Gemini 额度保护熔断，已阻止挂单：{gem_reason_prop}")
+
+        if eff_provider == PROVIDER_CLAUDE_CLI and contains_cjk(prompt):
+            cjk_tip = "提示：发往官方 Claude CLI 的技术指令建议尽量使用纯英文（降风控关联特征且更省 Token）。"
+            eff_reason = f"{eff_reason} · {cjk_tip}" if eff_reason else cjk_tip
 
         rec = store.propose(
             objective,
@@ -282,6 +492,8 @@ def create_server(store=None):
             provider=eff_provider,
             task_tier=norm_tier,
             routing_reason=eff_reason,
+            authored_by=eff_authors,
+            requires_independent_review=req_indep,
         )
         ident = rec["dispatch_id"]
         prov = rec["provider"]
@@ -377,9 +589,20 @@ def create_server(store=None):
             return result(codex_snap, json.dumps(codex_snap, ensure_ascii=False))
         codex_snap = store.quota.read_cached_or_rollout()
         claude_snap = store.claude_quota.read_cached()
-        by_provider = {PROVIDER_CODEX: codex_snap, PROVIDER_CLAUDE_AGY: claude_snap}
+        gemini_snap = store.gemini_quota.read_cached()
+        claude_cli_snap = store.claude_cli_quota.read_cached()
+        by_provider = {
+            PROVIDER_CODEX: codex_snap,
+            PROVIDER_CLAUDE_AGY: claude_snap,
+            PROVIDER_GEMINI_AGY: gemini_snap,
+            PROVIDER_CLAUDE_CLI: claude_cli_snap,
+        }
         if provider == PROVIDER_CLAUDE_AGY:
             payload = dict(claude_snap, quota_by_provider=by_provider)
+        elif provider == PROVIDER_GEMINI_AGY:
+            payload = dict(gemini_snap, quota_by_provider=by_provider)
+        elif provider == PROVIDER_CLAUDE_CLI:
+            payload = dict(claude_cli_snap, quota_by_provider=by_provider)
         elif provider in (PROVIDER_CODEX, "all"):
             payload = dict(codex_snap, quota_by_provider=by_provider)
         else:
@@ -394,19 +617,65 @@ def create_server(store=None):
         if provider == PROVIDER_CLAUDE_AGY:
             claude_snap = await asyncio.to_thread(store.claude_quota.refresh_live)
             codex_snap = store.quota.read_cached_or_rollout()
-            by_provider = {PROVIDER_CODEX: codex_snap, PROVIDER_CLAUDE_AGY: claude_snap}
+            gemini_snap = store.gemini_quota.read_cached()
+            claude_cli_snap = store.claude_cli_quota.read_cached()
+            by_provider = {
+                PROVIDER_CODEX: codex_snap,
+                PROVIDER_CLAUDE_AGY: claude_snap,
+                PROVIDER_GEMINI_AGY: gemini_snap,
+                PROVIDER_CLAUDE_CLI: claude_cli_snap,
+            }
             payload = dict(claude_snap, quota_by_provider=by_provider)
+        elif provider == PROVIDER_GEMINI_AGY:
+            gemini_snap = await asyncio.to_thread(store.gemini_quota.refresh_live)
+            codex_snap = store.quota.read_cached_or_rollout()
+            claude_snap = store.claude_quota.read_cached()
+            claude_cli_snap = store.claude_cli_quota.read_cached()
+            by_provider = {
+                PROVIDER_CODEX: codex_snap,
+                PROVIDER_CLAUDE_AGY: claude_snap,
+                PROVIDER_GEMINI_AGY: gemini_snap,
+                PROVIDER_CLAUDE_CLI: claude_cli_snap,
+            }
+            payload = dict(gemini_snap, quota_by_provider=by_provider)
+        elif provider == PROVIDER_CLAUDE_CLI:
+            claude_cli_snap = await asyncio.to_thread(store.claude_cli_quota.refresh_live)
+            codex_snap = store.quota.read_cached_or_rollout()
+            claude_snap = store.claude_quota.read_cached()
+            gemini_snap = store.gemini_quota.read_cached()
+            by_provider = {
+                PROVIDER_CODEX: codex_snap,
+                PROVIDER_CLAUDE_AGY: claude_snap,
+                PROVIDER_GEMINI_AGY: gemini_snap,
+                PROVIDER_CLAUDE_CLI: claude_cli_snap,
+            }
+            payload = dict(claude_cli_snap, quota_by_provider=by_provider)
         elif provider == "all":
-            codex_snap, claude_snap = await asyncio.gather(
+            # One `agy usage --json` refresh via `claude_quota` populates sibling `gemini_quota` too.
+            codex_snap, claude_snap, claude_cli_snap = await asyncio.gather(
                 asyncio.to_thread(store.quota.refresh_live),
                 asyncio.to_thread(store.claude_quota.refresh_live),
+                asyncio.to_thread(store.claude_cli_quota.refresh_live),
             )
-            by_provider = {PROVIDER_CODEX: codex_snap, PROVIDER_CLAUDE_AGY: claude_snap}
+            gemini_snap = store.gemini_quota.read_cached()
+            by_provider = {
+                PROVIDER_CODEX: codex_snap,
+                PROVIDER_CLAUDE_AGY: claude_snap,
+                PROVIDER_GEMINI_AGY: gemini_snap,
+                PROVIDER_CLAUDE_CLI: claude_cli_snap,
+            }
             payload = dict(codex_snap, quota_by_provider=by_provider)
         elif provider == PROVIDER_CODEX:
             codex_snap = await asyncio.to_thread(store.quota.refresh_live)
             claude_snap = store.claude_quota.read_cached()
-            by_provider = {PROVIDER_CODEX: codex_snap, PROVIDER_CLAUDE_AGY: claude_snap}
+            gemini_snap = store.gemini_quota.read_cached()
+            claude_cli_snap = store.claude_cli_quota.read_cached()
+            by_provider = {
+                PROVIDER_CODEX: codex_snap,
+                PROVIDER_CLAUDE_AGY: claude_snap,
+                PROVIDER_GEMINI_AGY: gemini_snap,
+                PROVIDER_CLAUDE_CLI: claude_cli_snap,
+            }
             payload = dict(codex_snap, quota_by_provider=by_provider)
         else:
             raise ValueError(f"Unsupported quota provider: {provider!r}")

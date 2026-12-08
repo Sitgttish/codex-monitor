@@ -25,10 +25,16 @@ let inputTarget: { thread: string | null; dispatch: string | null } | null = nul
 let detail: SessionDetail | null = null;
 let quota: QuotaSnapshot | null = null;
 let claudeQuota: QuotaSnapshot | null = null;
+let geminiQuota: QuotaSnapshot | null = null;
+let claudeCliQuota: QuotaSnapshot | null = null;
 let quotaRevision = 0;
 let claudeQuotaRevision = 0;
+let geminiQuotaRevision = 0;
+let claudeCliQuotaRevision = 0;
 let quotaLoading = false;
 let claudeQuotaLoading = false;
+let geminiQuotaLoading = false;
+let claudeCliQuotaLoading = false;
 let listSampleTime = 0;
 let rendered = '';
 let fingerprint = '';
@@ -50,7 +56,10 @@ let disposed = false;
 const TERMINAL_STATUSES = new Set(['completed', 'rejected', 'failed', 'cancelled']);
 
 function engineLabel(provider?: DispatchProvider | null): string {
-  return provider === 'claude_agy' ? 'Claude' : 'Codex';
+  if (provider === 'gemini_agy') return 'Gemini';
+  if (provider === 'claude_cli') return 'Claude Code';
+  if (provider === 'claude_agy') return 'Claude';
+  return 'Codex';
 }
 
 function syncSurface() {
@@ -149,6 +158,8 @@ function mergedQuotaByProvider(): Partial<Record<DispatchProvider, QuotaSnapshot
   const map: Partial<Record<DispatchProvider, QuotaSnapshot>> = {};
   if (quota) map.codex = quota;
   if (claudeQuota) map.claude_agy = claudeQuota;
+  if (geminiQuota) map.gemini_agy = geminiQuota;
+  if (claudeCliQuota) map.claude_cli = claudeCliQuota;
   return map;
 }
 
@@ -168,6 +179,8 @@ async function refresh(initial?: MonitorListState, focus = false) {
   const version = revision;
   const quotaVersion = quotaRevision;
   const claudeVersion = claudeQuotaRevision;
+  const geminiVersion = geminiQuotaRevision;
+  const claudeCliVersion = claudeCliQuotaRevision;
   const state = initial ?? await call<MonitorListState>('app_list_state');
   const sampleTime = initial && initial === list ? listSampleTime : performance.now();
   if (version !== revision || disposed) return;
@@ -209,9 +222,19 @@ async function refresh(initial?: MonitorListState, focus = false) {
     quota = snapshot;
   }
   const cSnap = state.quota_by_provider?.claude_agy ?? null;
-  if (claudeVersion === claudeQuotaRevision && cSnap && (!claudeQuota?.captured_at
+  if (claudeVersion === claudeQuotaRevision && cSnap && (!claudeQuota?.captured_at || !cSnap.available
     || (cSnap.captured_at && Date.parse(cSnap.captured_at) >= Date.parse(claudeQuota.captured_at)))) {
     claudeQuota = cSnap;
+  }
+  const gSnap = state.quota_by_provider?.gemini_agy ?? null;
+  if (geminiVersion === geminiQuotaRevision && gSnap && (!geminiQuota?.captured_at || !gSnap.available
+    || (gSnap.captured_at && Date.parse(gSnap.captured_at) >= Date.parse(geminiQuota.captured_at)))) {
+    geminiQuota = gSnap;
+  }
+  const cliSnap = state.quota_by_provider?.claude_cli ?? null;
+  if (claudeCliVersion === claudeCliQuotaRevision && cliSnap && (!claudeCliQuota?.captured_at || !cliSnap.available
+    || (cliSnap.captured_at && Date.parse(cliSnap.captured_at) >= Date.parse(claudeCliQuota.captured_at)))) {
+    claudeCliQuota = cliSnap;
   }
   selected = session?.session_key ?? key;
   renderList();
@@ -250,6 +273,14 @@ function setQuota(snapshot: QuotaSnapshot, provider: DispatchProvider = 'codex')
     claudeQuota = snapshot;
     claudeQuotaRevision++;
     view.setProviderQuota('claude_agy', snapshot);
+  } else if (provider === 'gemini_agy') {
+    geminiQuota = snapshot;
+    geminiQuotaRevision++;
+    view.setProviderQuota('gemini_agy', snapshot);
+  } else if (provider === 'claude_cli') {
+    claudeCliQuota = snapshot;
+    claudeCliQuotaRevision++;
+    view.setProviderQuota('claude_cli', snapshot);
   } else {
     quota = snapshot;
     quotaRevision++;
@@ -265,6 +296,16 @@ function setQuota(snapshot: QuotaSnapshot, provider: DispatchProvider = 'codex')
       claudeQuota = snapshot.quota_by_provider.claude_agy;
       claudeQuotaRevision++;
       view.setProviderQuota('claude_agy', claudeQuota);
+    }
+    if (provider !== 'gemini_agy' && snapshot.quota_by_provider.gemini_agy) {
+      geminiQuota = snapshot.quota_by_provider.gemini_agy;
+      geminiQuotaRevision++;
+      view.setProviderQuota('gemini_agy', geminiQuota);
+    }
+    if (provider !== 'claude_cli' && snapshot.quota_by_provider.claude_cli) {
+      claudeCliQuota = snapshot.quota_by_provider.claude_cli;
+      claudeCliQuotaRevision++;
+      view.setProviderQuota('claude_cli', claudeCliQuota);
     }
   }
 }
@@ -289,6 +330,51 @@ async function refreshQuota(manual: boolean, provider?: DispatchProvider | 'all'
     } finally {
       claudeQuotaLoading = false;
       if (ready) view.setProviderQuotaLoading('claude_agy', false);
+    }
+    return;
+  }
+  if (provider === 'gemini_agy') {
+    if (geminiQuotaLoading) return;
+    geminiQuotaLoading = true;
+    view.setProviderQuotaLoading('gemini_agy', true);
+    try {
+      const snapshot = await call<QuotaSnapshot>('app_refresh_quota', { provider: 'gemini_agy' });
+      if (!ready) return;
+      setQuota(snapshot, 'gemini_agy');
+      if (manual) {
+        const toast = !snapshot.error ? 'Gemini 额度已实时校准'
+          : snapshot.available ? '已显示可用 Gemini 额度，校准或缓存未完成' : '暂时无法获取 Gemini 额度';
+        view.showToast(toast);
+      }
+    } catch {
+      if (ready && manual) view.showToast('暂时无法校准 Gemini 额度');
+    } finally {
+      geminiQuotaLoading = false;
+      if (ready) view.setProviderQuotaLoading('gemini_agy', false);
+    }
+    return;
+  }
+  if (provider === 'claude_cli') {
+    if (claudeCliQuotaLoading) return;
+    claudeCliQuotaLoading = true;
+    view.setProviderQuotaLoading('claude_cli', true);
+    try {
+      const snapshot = await call<QuotaSnapshot>('app_refresh_quota', { provider: 'claude_cli' });
+      if (!ready) return;
+      setQuota(snapshot, 'claude_cli');
+      if (manual) {
+        const toast = snapshot.error
+          ? snapshot.error
+          : snapshot.available
+            ? '官方 Claude Code 额度与登录状态已校验'
+            : (snapshot.note || '官方 Claude Code 额度与登录状态已校验');
+        view.showToast(toast, 3600);
+      }
+    } catch {
+      if (ready && manual) view.showToast('暂时无法校验官方 Claude CLI 登录状态');
+    } finally {
+      claudeCliQuotaLoading = false;
+      if (ready) view.setProviderQuotaLoading('claude_cli', false);
     }
     return;
   }
@@ -362,14 +448,18 @@ const view = new MonitorView(document.querySelector<HTMLElement>('#app')!, {
       await call('app_approve_dispatch', {
         ...serverArgs,
         provider,
-        fast_mode: provider === 'claude_agy' ? false : serverArgs.fast_mode,
+        fast_mode: provider === 'codex' ? serverArgs.fast_mode : false,
       });
       await refreshAfterAction();
       const { dispatch_id, model, effort, sandbox, fast_mode } = serverArgs;
       const fastLabel = provider === 'codex' && fast_mode ? ' · Fast Mode' : '';
-      const receipt = provider === 'claude_agy'
-        ? `我已在 Codex Monitor 批准 Claude（Google 订阅）派单 ${dispatch_id}（模型 ${model} / ${effort} / ${sandbox}），Claude 已开始后台执行。如尚未启动后台 waiter，请运行 wait_dispatch.py 等待完成并核验后用大白话汇总结果。`
-        : `我已在 Codex Monitor 批准派单 ${dispatch_id}（模型 ${model} / ${effort} / ${sandbox}${fastLabel}），Codex 已开始后台执行。如尚未启动后台 waiter，请运行 wait_dispatch.py 等待完成并核验后用大白话汇总结果。`;
+      const receipt = provider === 'gemini_agy'
+        ? `我已在 Codex Monitor 批准 Gemini（Google 订阅）派单 ${dispatch_id}（模型 ${model} / ${effort} / ${sandbox}），Gemini 已开始后台执行。如尚未启动后台 waiter，请运行 wait_dispatch.py 等待完成并核验后用大白话汇总结果。`
+        : provider === 'claude_cli'
+          ? `我已在 Codex Monitor 批准 Claude Code（官方 CLI）派单 ${dispatch_id}（模型 ${model} / ${effort} / ${sandbox}），Claude Code 已开始后台执行。如尚未启动后台 waiter，请运行 wait_dispatch.py 等待完成并核验后用大白话汇总结果。`
+          : provider === 'claude_agy'
+            ? `我已在 Codex Monitor 批准 Claude（Google 订阅）派单 ${dispatch_id}（模型 ${model} / ${effort} / ${sandbox}），Claude 已开始后台执行。如尚未启动后台 waiter，请运行 wait_dispatch.py 等待完成并核验后用大白话汇总结果。`
+            : `我已在 Codex Monitor 批准派单 ${dispatch_id}（模型 ${model} / ${effort} / ${sandbox}${fastLabel}），Codex 已开始后台执行。如尚未启动后台 waiter，请运行 wait_dispatch.py 等待完成并核验后用大白话汇总结果。`;
       if (shouldNotify) {
         view.showToast(`已批准，${label} 正在启动...`);
         await message(receipt, {
@@ -524,7 +614,9 @@ const view = new MonitorView(document.querySelector<HTMLElement>('#app')!, {
   onOfferAccept: async offer => {
     const label = engineLabel(offer.provider);
     const resumePart = offer.resume_session_id ? `，resume_session_id=${offer.resume_session_id}` : '';
-    const text = `✓ 同意弹出派单卡（按自动路由：${label} / ${offer.model} / ${offer.effort}，task_tier=${offer.task_tier}${resumePart}）。请直接调用 propose_codex_dispatch 弹出审批卡。`;
+    const authorPart = offer.authored_by ? `，authored_by=${offer.authored_by}` : '';
+    const sandboxPart = offer.sandbox ? ` / ${offer.sandbox}` : '';
+    const text = `✓ 同意弹出派单卡（provider=${offer.provider}，${label} / ${offer.model} / ${offer.effort}${sandboxPart}，task_tier=${offer.task_tier}${authorPart}${resumePart}）。请直接调用 propose_codex_dispatch 弹出审批卡。`;
     const ok = await message(text);
     if (!ok) throw new Error('未能发送派单确认');
   },
@@ -585,7 +677,7 @@ app.ontoolresult = res => {
   }
   const data = res.structuredContent;
   if (!data) return;
-  if (bootOffer || data.surface === 'offer') {
+  if (bootOffer || data.surface === 'offer' || data.surface === 'human_review') {
     isOfferSurface = true;
     isInlineApproval = false;
     stopInlinePolling();

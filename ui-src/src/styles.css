@@ -2798,10 +2798,34 @@ html[data-surface='inline'] .cm-timeline-inner,
   border-color: rgba(245, 158, 11, 0.3);
 }
 
+.cm-engine-pill.claude-cli {
+  color: #c2410c;
+  background: rgba(234, 88, 12, 0.1);
+  border-color: rgba(234, 88, 12, 0.28);
+}
+
+[data-theme='dark'] .cm-engine-pill.claude-cli {
+  color: #fb923c;
+  background: rgba(249, 115, 22, 0.16);
+  border-color: rgba(249, 115, 22, 0.34);
+}
+
 .cm-engine-pill.codex {
   color: var(--cm-brand);
   background: var(--cm-brand-soft);
   border-color: rgba(59, 130, 246, 0.22);
+}
+
+.cm-engine-pill.gemini {
+  color: #0369a1;
+  background: rgba(14, 165, 233, 0.1);
+  border-color: rgba(14, 165, 233, 0.26);
+}
+
+[data-theme='dark'] .cm-engine-pill.gemini {
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.32);
 }
 
 .cm-quota-divider {

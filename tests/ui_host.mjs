@@ -9,13 +9,18 @@ const argMode = process.argv[2] || 'global';
 const pane = argMode === 'pane';
 const paneCross = argMode === 'pane-cross-session';
 const paneUnbound = argMode === 'pane-unbound';
-const inline = argMode === 'inline' || argMode === 'claude-inline';
+const inline = argMode === 'inline' || argMode === 'claude-inline' || argMode === 'claude-cli-inline' || argMode === 'gemini-inline';
 const claudeInline = argMode === 'claude-inline';
+const claudeCliInline = argMode === 'claude-cli-inline';
+const geminiInline = argMode === 'gemini-inline';
 const claudeGlobal = argMode === 'claude-global';
+const claudeCliGlobal = argMode === 'claude-cli-global';
+const geminiGlobal = argMode === 'gemini-global';
 const inlineSafety = argMode === 'inline-safety';
+const humanReview = argMode === 'human-review';
 const threadLaunch = argMode === 'global-thread';
-const globalOverview = !pane && !paneCross && !paneUnbound && !inline && !inlineSafety && !threadLaunch;
-const hasMessage = pane || paneCross || paneUnbound || inline || inlineSafety;
+const globalOverview = !pane && !paneCross && !paneUnbound && !inline && !inlineSafety && !humanReview && !threadLaunch;
+const hasMessage = pane || paneCross || paneUnbound || inline || inlineSafety || humanReview;
 const elements = new Map();
 const log = [];
 let focused = '';
@@ -51,6 +56,8 @@ function element(key) {
 globalThis.document = { querySelector: element, documentElement: element('html'), body: element('body') };
 if (inline || inlineSafety) {
   document.documentElement.dataset.bootSurface = 'inline';
+} else if (humanReview) {
+  document.documentElement.dataset.bootSurface = 'offer';
 }
 globalThis.CSS = { escape: s => s };
 globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
@@ -75,19 +82,37 @@ const claudeQuota = { available: true, provider: 'claude_agy', source: 'cached_c
   primary: {label:'5小时限额',window_minutes:300,used_percent:4,remaining_percent:96,resets_at:null,reset_state:'not_started'},
   secondary: {label:'周限额（7天）',window_minutes:10080,used_percent:2,remaining_percent:98,resets_at:null,reset_state:'scheduled'},
   captured_at: '2026-12-06T10:56:00Z', stale: false };
-const round = claudeInline
-  ? { dispatch_id: 'approved-id', provider: 'claude_agy', round_number: 1, status: 'pending_approval', prompt: 'claude fixture prompt',
-      objective: 'Claude architecture review', human_summary:'Check dual-engine isolation', source_conversation:'Claude review',
-      prompt_line_count: 1, model: 'claude-opus-5-5', resolved_model: 'claude-opus-5-5-high', effort: 'high', sandbox: 'read-only', fast_mode: false, work_dir: '/workspace',
+const claudeCliQuota = { available: true, provider: 'claude_cli', source: 'cached_event', plan_type: 'claude_pro', limit_id: 'claude_cli',
+  primary: {label:'5小时限额',window_minutes:300,used_percent:3,remaining_percent:97,resets_at:null,reset_state:'scheduled'},
+  secondary: {label:'周限额（7天）',window_minutes:10080,used_percent:5,remaining_percent:95,resets_at:null,reset_state:'scheduled'},
+  captured_at: '2026-12-07T05:20:00Z', stale: false };
+const geminiQuota = { available: true, provider: 'gemini_agy', source: 'cached_cli', plan_type: 'google_subscription', limit_id: 'gemini',
+  primary: {label:'5小时限额',window_minutes:300,used_percent:3,remaining_percent:97,resets_at:null,reset_state:'scheduled'},
+  secondary: {label:'周限额（7天）',window_minutes:10080,used_percent:42,remaining_percent:58,resets_at:null,reset_state:'scheduled'},
+  captured_at: '2026-12-07T18:10:00Z', stale: false };
+const round = geminiInline
+  ? { dispatch_id: 'approved-id', provider: 'gemini_agy', round_number: 1, status: 'pending_approval', prompt: 'carbon deep dive prompt',
+      objective: 'Carbon deep diagnosis', human_summary:'Trace stubborn cross-file bug with Carbon', source_conversation:'Carbon diagnosis',
+      prompt_line_count: 1, model: 'gemini-4-carbon', resolved_model: 'gemini-4-carbon-high', effort: 'high', sandbox: 'read-only', fast_mode: false, work_dir: '/workspace',
       context_files: [], steps: [], command_count: 0, web_search_count: 0, file_change_count: 0, tool_count: 0, final_reply: '' }
-  : { dispatch_id: 'approved-id', round_number: 1, status: 'pending_approval', prompt: 'technical fixture prompt',
-      objective: 'Check the report', human_summary:'Show what changed in the report', source_conversation:'Report review',
-      prompt_line_count: 1, model: 'gpt-test', effort: 'high', sandbox: 'read-only', work_dir: '/workspace',
-      context_files: [], steps: [], command_count: 0, web_search_count: 0, file_change_count: 0, final_reply: '' };
+  : claudeCliInline
+  ? { dispatch_id: 'approved-id', provider: 'claude_cli', round_number: 1, status: 'pending_approval', prompt: 'fable cli prompt',
+      objective: 'Fable fullstack refactor', human_summary:'Refactor across 5 files', source_conversation:'Fable refactor',
+      prompt_line_count: 1, model: 'claude-fable-5-2', resolved_model: 'claude-fable-5-2', effort: 'high', sandbox: 'workspace-write', fast_mode: false, work_dir: '/workspace',
+      context_files: [], steps: [], command_count: 0, web_search_count: 0, file_change_count: 0, tool_count: 0, final_reply: '' }
+  : claudeInline
+    ? { dispatch_id: 'approved-id', provider: 'claude_agy', round_number: 1, status: 'pending_approval', prompt: 'claude fixture prompt',
+        objective: 'Claude architecture review', human_summary:'Check dual-engine isolation', source_conversation:'Claude review',
+        prompt_line_count: 1, model: 'claude-opus-5-5', resolved_model: 'claude-opus-5-5-high', effort: 'high', sandbox: 'read-only', fast_mode: false, work_dir: '/workspace',
+        context_files: [], steps: [], command_count: 0, web_search_count: 0, file_change_count: 0, tool_count: 0, final_reply: '' }
+    : { dispatch_id: 'approved-id', round_number: 1, status: 'pending_approval', prompt: 'technical fixture prompt',
+        objective: 'Check the report', human_summary:'Show what changed in the report', source_conversation:'Report review',
+        prompt_line_count: 1, model: 'gpt-test', effort: 'high', sandbox: 'read-only', work_dir: '/workspace',
+        context_files: [], steps: [], command_count: 0, web_search_count: 0, file_change_count: 0, tool_count: 0, final_reply: '' };
 const olderRound = { ...round, dispatch_id: 'older-id', round_number: 1, status: 'completed',
   objective: 'Earlier completed round', final_reply: 'done earlier' };
 const thread = '01234567-1234-7123-8123-0123456789ab';
-const detail = { session_key: 'session/approved-id', provider: claudeInline ? 'claude_agy' : 'codex', thread_id: thread, project_name: 'Report project', work_dir: '/workspace',
+const detail = { session_key: 'session/approved-id', provider: geminiInline ? 'gemini_agy' : claudeCliInline ? 'claude_cli' : claudeInline ? 'claude_agy' : 'codex', thread_id: thread, project_name: 'Report project', work_dir: '/workspace',
   model: round.model, sandbox: 'read-only', title: round.objective, status: 'pending_approval', effort: 'high',
   rounds: inline ? [olderRound, { ...round, round_number: 2 }] : [round] };
 const summary = { ...detail, rounds: undefined, updated_at:'', has_pending_approval: true, pending_dispatch_id:round.dispatch_id,
@@ -108,11 +133,18 @@ const state = { fingerprint:'a', updated_at:'',
     sessions:[session], session_count:1, pending_count:Number(session.has_pending_approval),
     running_count:Number(session.status === 'running')})),
   ...(pane ? {} : {quota}),
-  ...(claudeGlobal || claudeInline ? {
-    quota_by_provider: { codex: quota, claude_agy: claudeQuota },
+  ...(claudeGlobal || claudeInline || claudeCliGlobal || claudeCliInline || geminiGlobal || geminiInline ? {
+    quota_by_provider: {
+      codex: quota,
+      claude_agy: claudeQuota,
+      ...(geminiGlobal || geminiInline ? { gemini_agy: geminiQuota } : {}),
+      ...(claudeCliGlobal || claudeCliInline ? { claude_cli: claudeCliQuota } : {}),
+    },
     providers: [
       { id: 'codex', label: 'OpenAI Codex', subscription_label: 'ChatGPT Pro', available: true, supports_fast_mode: true, efforts: ['low','medium','high','xhigh','max','ultra'] },
       { id: 'claude_agy', label: 'Claude (Antigravity)', subscription_label: 'Google 订阅', available: true, supports_fast_mode: false, efforts: ['low','medium','high'] },
+      ...(geminiGlobal || geminiInline ? [{ id: 'gemini_agy', label: 'Gemini (Antigravity)', subscription_label: 'Google 订阅', available: true, supports_fast_mode: false, efforts: ['low','medium','high','xhigh'] }] : []),
+      ...(claudeCliGlobal || claudeCliInline ? [{ id: 'claude_cli', label: 'Claude Code (官方 CLI)', subscription_label: 'Claude 订阅', available: true, supports_fast_mode: false, efforts: ['low','medium','high','xhigh','max'] }] : []),
     ],
     available_models_by_provider: {
       codex: [{ slug: 'gpt-test', display_name: 'GPT-Test', description: '', efforts: ['low','medium','high','xhigh','max','ultra'], provider: 'codex' }],
@@ -120,6 +152,20 @@ const state = { fingerprint:'a', updated_at:'',
         { slug: 'claude-opus-5-5', display_name: 'Claude Opus 5.5', description: '', efforts: ['low','medium','high'], default_effort: 'high', provider: 'claude_agy' },
         { slug: 'claude-sonnet-5-5', display_name: 'Claude Sonnet 5.5', description: '', efforts: ['low','medium','high'], default_effort: 'high', provider: 'claude_agy' },
       ],
+      ...(geminiGlobal || geminiInline ? {
+        gemini_agy: [
+          { slug: 'gemini-4-carbon', display_name: 'Gemini 4 Carbon', description: '', efforts: ['low','medium','high'], default_effort: 'high', provider: 'gemini_agy' },
+          { slug: 'gemini-4-hydrogen', display_name: 'Gemini 4 Hydrogen', description: '', efforts: ['low','medium','high','xhigh'], default_effort: 'high', provider: 'gemini_agy' },
+          { slug: 'gemini-4-neon', display_name: 'Gemini 4 Neon', description: '', efforts: ['low','medium','high','xhigh'], default_effort: 'high', provider: 'gemini_agy' },
+        ],
+      } : {}),
+      ...(claudeCliGlobal || claudeCliInline ? {
+        claude_cli: [
+          { slug: 'claude-fable-5-2', display_name: 'Claude Fable 5.2', description: '', efforts: ['low','medium','high','xhigh','max'], default_effort: 'high', provider: 'claude_cli' },
+          { slug: 'claude-opus-5-5', display_name: 'Claude Opus 5.5', description: '', efforts: ['low','medium','high','xhigh','max'], default_effort: 'high', provider: 'claude_cli' },
+          { slug: 'claude-sonnet-5-5', display_name: 'Claude Sonnet 5.5', description: '', efforts: ['low','medium','high','xhigh','max'], default_effort: 'high', provider: 'claude_cli' },
+        ],
+      } : {}),
     },
   } : {}),
   total_sessions:2, pending_count: paneCross ? 2 : 1, running_count: paneCross ? 0 : 1 };
@@ -151,6 +197,14 @@ function tool(name, args) {
       if (args?.provider === 'claude_agy') {
         return { ...claudeQuota, source: 'live_cli', captured_at: '2026-12-06T11:00:00Z',
           quota_by_provider: { codex: quota, claude_agy: { ...claudeQuota, source: 'live_cli', captured_at: '2026-12-06T11:00:00Z' } } };
+      }
+      if (args?.provider === 'gemini_agy') {
+        return { ...geminiQuota, source: 'live_cli', captured_at: '2026-12-07T18:15:00Z',
+          quota_by_provider: { codex: quota, claude_agy: claudeQuota, gemini_agy: { ...geminiQuota, source: 'live_cli', captured_at: '2026-12-07T18:15:00Z' } } };
+      }
+      if (args?.provider === 'claude_cli') {
+        return { ...claudeCliQuota, source: 'live_event', captured_at: '2026-12-07T05:30:00Z',
+          quota_by_provider: { codex: quota, claude_agy: claudeQuota, claude_cli: { ...claudeCliQuota, source: 'live_event', captured_at: '2026-12-07T05:30:00Z' } } };
       }
       return quotaFailure ? {...quota, error:'offline'} : {
         ...quota, source:'live_rpc', captured_at:'2026-12-03T20:01:00Z',
@@ -189,7 +243,7 @@ window.parent = { postMessage: req => {
     if (isDispatchCall) maximum = Math.max(maximum, ++dispatchInFlight);
     if (name === 'app_get_preferences') {
       // Host result arrives before preference loading finishes.
-      if (inlineSafety) {
+      if (inlineSafety || humanReview) {
         // Withhold BOTH tool-input and tool-result until after initial startup completes!
       } else if (inline) {
         notify('ui/notifications/tool-input', {arguments:{objective:round.objective, prompt:round.prompt, work_dir:round.work_dir}});
@@ -229,10 +283,53 @@ const html = readFileSync(new URL('../ui/app.html', import.meta.url),'utf8');
 const js = html.match(/<script type="module">([\s\S]*?)<\/script>/)[1];
 await import('data:text/javascript;base64,' + Buffer.from(js).toString('base64'));
 assert.equal(document.documentElement.dataset.theme,'dark');
-assert.equal(document.documentElement.dataset.surface, (inline || inlineSafety) ? 'inline' : hasMessage ? 'pane' : 'global');
+assert.equal(document.documentElement.dataset.surface, humanReview ? 'offer' : (inline || inlineSafety) ? 'inline' : hasMessage ? 'pane' : 'global');
 assert.equal(document.documentElement.style['--color-text-primary'],'#fff');
 const timeline = element('.cm-timeline-inner');
 const mode = name => element(`[data-view="${name}"]`).attributes.get('aria-selected');
+
+if (humanReview) {
+  assert.equal(timers.has(300_000), false, 'Offer/human-review bar must never schedule 5-minute quota refreshes');
+  notify('ui/notifications/tool-result', {content:[], structuredContent:{
+    surface: 'human_review',
+    summary: '无可用外部引擎，需人工复核',
+    task_tier: 'critical_review',
+    task_tier_label: '关键审查 / 终审',
+    provider: 'gemini_agy',
+    model: 'gemini-4-carbon',
+    effort: 'high',
+    sandbox: 'read-only',
+    independent_reviewer_available: false,
+    routing_reason: '外部引擎均已耗尽',
+    advisory: '已阻止同族自审，请人工复核',
+    quota_summary: 'Codex 0%',
+  }});
+  await until(() => timeline.innerHTML.includes('需人工复核'));
+  assert.match(timeline.innerHTML, /data-provider="human_review"/);
+  assert.match(timeline.innerHTML, /已阻止同族自审/);
+  assert.doesNotMatch(timeline.innerHTML, /offer-accept/);
+  assert.doesNotMatch(timeline.innerHTML, /cm-approval-card/);
+  // N6: carbon_deep_dive fallback renders stay-in-Neon wording instead of self-audit wording
+  notify('ui/notifications/tool-result', {content:[], structuredContent:{
+    surface: 'human_review',
+    summary: '全池均达保护线，留在主对话处理',
+    task_tier: 'carbon_deep_dive',
+    task_tier_label: 'Carbon 深度只读诊断',
+    provider: 'gemini_agy',
+    model: 'gemini-4-carbon',
+    effort: 'high',
+    sandbox: 'read-only',
+    independent_reviewer_available: false,
+    routing_reason: 'Gemini 池未过保护线且外部池已见底',
+    advisory: '建议留在主对话 Neon 处理或等待窗口重置',
+    quota_summary: 'Gemini 10%',
+  }});
+  await until(() => timeline.innerHTML.includes('建议留在主对话 Neon 处理'));
+  assert.match(timeline.innerHTML, /建议留主对话/);
+  assert.doesNotMatch(timeline.innerHTML, /已阻止同族自审/);
+  assert.doesNotMatch(timeline.innerHTML, /offer-accept/);
+  process.exit(0);
+}
 
 if (inlineSafety) {
   assert.equal(timers.has(300_000), false, 'Inline boot must never schedule 5-minute quota refreshes');
@@ -297,6 +394,59 @@ if (claudeInline) {
   assert.equal(calls('app_approve_dispatch').at(-1).params.arguments.fast_mode, false);
   assert.match(log.find(r => r.method === 'ui/message').params.content[0].text, /批准 Claude（Google 订阅）派单 approved-id/);
   assert.match(timeline.innerHTML, /Claude 正在启动|Claude/);
+  process.exit(0);
+}
+
+if (claudeCliInline) {
+  await until(() => timeline.innerHTML.includes('cm-approval-card'));
+  assert.match(timeline.innerHTML, /Claude Code · 官方 CLI · Claude 订阅/);
+  assert.match(timeline.innerHTML, /claude-fable-5-2/);
+  assert.doesNotMatch(timeline.innerHTML, /data-draft-field="fastMode"/, 'Claude CLI draft must hide Fast Mode');
+  assert.doesNotMatch(timeline.innerHTML, /value="ultra"/, 'Claude CLI effort select must omit ultra');
+  assert.match(timeline.innerHTML, /value="xhigh"/, 'Claude CLI effort select must include xhigh');
+  assert.match(timeline.innerHTML, /同意并派发给 Claude Code/);
+  click('approve-dispatch', {dispatchId: round.dispatch_id});
+  await until(() => calls('app_approve_dispatch').length === 1 && log.some(r => r.method === 'ui/message'));
+  assert.equal(calls('app_approve_dispatch').at(-1).params.arguments.provider, 'claude_cli');
+  assert.equal(calls('app_approve_dispatch').at(-1).params.arguments.fast_mode, false);
+  assert.match(log.find(r => r.method === 'ui/message').params.content[0].text, /批准 Claude Code（官方 CLI）派单 approved-id/);
+  process.exit(0);
+}
+
+if (geminiInline) {
+  await until(() => timeline.innerHTML.includes('cm-approval-card'));
+  assert.match(timeline.innerHTML, /Gemini · Google 订阅 · Gemini 池/);
+  assert.match(timeline.innerHTML, /gemini-4-carbon/);
+  assert.doesNotMatch(timeline.innerHTML, /data-draft-field="fastMode"/, 'Gemini draft must hide Fast Mode');
+  assert.doesNotMatch(timeline.innerHTML, /value="xhigh"/, 'Carbon effort select must omit xhigh');
+  assert.match(timeline.innerHTML, /value="workspace-write" disabled/, 'Phase 1 Gemini must disable workspace-write');
+  assert.match(timeline.innerHTML, /同意并派发给 Gemini/);
+  click('approve-dispatch', {dispatchId: round.dispatch_id});
+  await until(() => calls('app_approve_dispatch').length === 1 && log.some(r => r.method === 'ui/message'));
+  assert.equal(calls('app_approve_dispatch').at(-1).params.arguments.provider, 'gemini_agy');
+  assert.equal(calls('app_approve_dispatch').at(-1).params.arguments.sandbox, 'read-only');
+  assert.equal(calls('app_approve_dispatch').at(-1).params.arguments.fast_mode, false);
+  assert.match(log.find(r => r.method === 'ui/message').params.content[0].text, /批准 Gemini（Google 订阅）派单 approved-id/);
+  process.exit(0);
+}
+
+if (geminiGlobal) {
+  await until(() => timeline.innerHTML.includes('Gemini 剩余额度'));
+  assert.match(timeline.innerHTML, /Google 订阅 · 共享主对话池/);
+  assert.match(timeline.innerHTML, /刷新 Gemini/);
+  click('refresh-quota', {provider: 'gemini_agy'});
+  await until(() => element('.cm-toast').textContent === 'Gemini 额度已实时校准');
+  assert.equal(calls('app_refresh_quota').at(-1).params.arguments.provider, 'gemini_agy');
+  process.exit(0);
+}
+
+if (claudeCliGlobal) {
+  await until(() => timeline.innerHTML.includes('Claude Code 剩余额度'));
+  assert.match(timeline.innerHTML, /Claude Pro · 官方 CLI/);
+  assert.match(timeline.innerHTML, /校验官方 CLI/);
+  click('refresh-quota', {provider: 'claude_cli'});
+  await until(() => element('.cm-toast').textContent === '官方 Claude Code 额度与登录状态已校验');
+  assert.equal(calls('app_refresh_quota').at(-1).params.arguments.provider, 'claude_cli');
   process.exit(0);
 }
 

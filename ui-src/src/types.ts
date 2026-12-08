@@ -1,4 +1,4 @@
-export type DispatchProvider = 'codex' | 'claude_agy';
+export type DispatchProvider = 'codex' | 'claude_agy' | 'claude_cli' | 'gemini_agy';
 
 export type DispatchStatus =
   | 'pending_approval'
@@ -17,10 +17,12 @@ export type ViewMode = 'overview' | 'detail';
 export type SurfaceMode = 'pane' | 'global' | 'inline' | 'offer';
 
 export interface OfferPayload {
-  surface?: 'offer';
+  surface?: 'offer' | 'human_review';
   summary: string;
   task_tier: string;
   task_tier_label: string;
+  authored_by?: string | null;
+  independent_reviewer_available?: boolean;
   provider: DispatchProvider;
   model: string;
   effort: EffortLevel;
@@ -87,7 +89,7 @@ export interface QuotaWindow {
 export interface QuotaSnapshot {
   available: boolean;
   provider?: DispatchProvider;
-  source: 'live_rpc' | 'rollout_snapshot' | 'cached_rpc' | 'live_cli' | 'cached_cli' | 'unavailable';
+  source: 'live_rpc' | 'rollout_snapshot' | 'cached_rpc' | 'live_cli' | 'cached_cli' | 'live_event' | 'cached_event' | 'unavailable';
   plan_type: string | null;
   limit_id: string | null;
   primary: QuotaWindow | null;
@@ -101,6 +103,7 @@ export interface QuotaSnapshot {
   captured_at: string | null;
   stale?: boolean;
   error?: string | null;
+  note?: string | null;
   quota_by_provider?: Partial<Record<DispatchProvider, QuotaSnapshot>>;
 }
 
@@ -205,6 +208,8 @@ export interface PendingDispatchCard {
   fast_mode?: boolean;
   task_tier?: string | null;
   routing_reason?: string;
+  authored_by?: string[] | string | null;
+  requires_independent_review?: boolean;
   gemini_model: string;
   created_at: string;
   status: DispatchStatus;
@@ -297,6 +302,9 @@ export interface DispatchRound {
   fast_mode?: boolean;
   task_tier?: string | null;
   routing_reason?: string;
+  authored_by?: string[] | string | null;
+  requires_independent_review?: boolean;
+  quota_delta?: { used_5h_delta?: number; used_7d_delta?: number } | null;
   work_dir: string;
   objective: string;
   human_summary?: string;

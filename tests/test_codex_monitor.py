@@ -314,8 +314,12 @@ class HistoricalTests(unittest.TestCase):
     def test_real_bridge_history_and_session_allowlist(self):
         root = Path.home() / ".codex"
         logs = root / "gemini-bridge-logs"
-        if not logs.is_dir():
-            self.skipTest("Local Gemini bridge history is unavailable")
+        try:
+            if not logs.is_dir():
+                self.skipTest("Local Gemini bridge history is unavailable")
+            list(logs.iterdir())
+        except PermissionError:
+            self.skipTest("Local Gemini bridge history is unreadable inside sandbox")
         store = Store(log_dir=logs, sessions_dir=root / "sessions")
         allowed, expected = set(), {}
         for path in logs.glob("codex-reply-*.events.jsonl"):
@@ -1220,6 +1224,11 @@ class BundleTests(unittest.TestCase):
             "pane-unbound",
             "claude-inline",
             "claude-global",
+            "claude-cli-inline",
+            "claude-cli-global",
+            "gemini-inline",
+            "gemini-global",
+            "human-review",
         ):
             with self.subTest(mode=mode):
                 proc = subprocess.run(
@@ -1253,7 +1262,9 @@ class ReauditGuardTests(unittest.TestCase):
         if auto_conv_id and "conversationId" not in effective:
             self._conv_seq += 1
             effective["conversationId"] = f"auto-conv-{self._conv_seq}"
-        env = os.environ | {"CODEX_MONITOR_HOOK_STATE_DIR": str(state_dir or self._state_tmp.name)}
+        env = {k: v for k, v in os.environ.items() if k != "CODEX_MONITOR_CHILD"} | {
+            "CODEX_MONITOR_HOOK_STATE_DIR": str(state_dir or self._state_tmp.name)
+        }
         proc = subprocess.run(
             [exe, str(ROOT / "bin/reaudit_stop_hook.py")],
             input=json.dumps(effective),
@@ -2434,12 +2445,20 @@ print(json.dumps({{"event":"result","result":{{"conversation_id":cid,"status":"S
         for forbidden in ("ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "PLUGIN_ROOT"):
             self.assertNotIn(forbidden, cap["env_keys"])
         self.assertEqual(cap["settings"]["useG1Credits"], False)
+        self.assertEqual(cap["settings"]["enableTerminalSandbox"], True)
+        self.assertEqual(cap["settings"]["allowNonWorkspaceAccess"], False)
+        self.assertEqual(cap["settings"]["toolPermission"], "proceed-in-sandbox")
         self.assertEqual(cap["settings"]["agentMode"], "")
+        self.assertNotIn("allow", cap["settings"]["permissions"])
         deny = cap["settings"]["permissions"]["deny"]
-        for rule in ("write_file(*)", "command(*)", "unsandboxed(*)", "mcp(*)", "read_url(*)", "execute_url(*)"):
+        for rule in ("write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "command(git push)", "command(rm)"):
             self.assertIn(rule, deny)
+        for dead in ("command(*)", "unsandboxed(*)", "invoke_subagent(*)", "schedule(*)", "edit_file(*)"):
+            self.assertNotIn(dead, deny)
+        self.assertIn(f"read_file({self.store.log_dir.resolve()})", deny)
 
-        # Workspace-write check: passes --mode accept-edits, still denies command/mcp/url.
+        # Workspace-write check: passes --mode accept-edits, uses proceed-in-sandbox (no command(*) wildcard),
+        # protects .git and expanded absolute sensitive paths.
         rec_w = self.store.propose(
             objective="Write check",
             prompt="Edit one file.",
@@ -2462,8 +2481,12 @@ print(json.dumps({{"event":"result","result":{{"conversation_id":cid,"status":"S
         cap_w = json.loads(capture_file.read_text(encoding="utf-8"))
         self.assertIn("--mode", cap_w["argv"])
         self.assertIn("accept-edits", cap_w["argv"])
+        self.assertEqual(cap_w["settings"]["toolPermission"], "proceed-in-sandbox")
+        self.assertEqual(cap_w["settings"]["allowNonWorkspaceAccess"], False)
+        self.assertNotIn("allow", cap_w["settings"]["permissions"])
         self.assertNotIn("write_file(*)", cap_w["settings"]["permissions"]["deny"])
-        self.assertIn("command(*)", cap_w["settings"]["permissions"]["deny"])
+        self.assertIn(f"write_file({self.work_a.resolve() / '.git'})", cap_w["settings"]["permissions"]["deny"])
+        self.assertIn("command(git push)", cap_w["settings"]["permissions"]["deny"])
         self.assertIn("mcp(*)", cap_w["settings"]["permissions"]["deny"])
 
     def test_claude_terminal_truth_table_resume_isolation_and_cumulative_usage(self):
@@ -2735,34 +2758,105 @@ print({sample_json!r})
         from server.events import classify_claude_terminal, parse_claude_events
         from server.quota import AgyQuota, _normalize_agy_cached
 
-        # P1-1: Deny lists block sed_file, notebook_edit, search_web, subagents, workflows, schedule, ask_question, and sensitive home config writes.
-        ro_deny = set(build_settings("read-only")["permissions"]["deny"])
-        ww_deny = set(build_settings("workspace-write")["permissions"]["deny"])
+        # P0-1 / P1-1 / P1-2 / P1-3: Valid agy resource kinds ONLY, no command(*) wildcard,
+        # no ~ or * in path rules, expanded absolute sensitive paths, .git & plugin self-protection,
+        # and live monitor tripwire killing forbidden orchestration/schedule tools immediately.
+        valid_kinds = ("command(", "read_file(", "write_file(", "read_url(", "execute_url(", "mcp(")
+        ro_cfg = build_settings("read-only", work_dir=str(self.work_a), log_dir=str(self.store.log_dir))
+        ww_cfg = build_settings("workspace-write", work_dir=str(self.work_a), log_dir=str(self.store.log_dir))
+        self.assertEqual(ro_cfg["toolPermission"], "proceed-in-sandbox")
+        self.assertEqual(ww_cfg["toolPermission"], "proceed-in-sandbox")
+        self.assertIs(ro_cfg["allowNonWorkspaceAccess"], False)
+        self.assertIs(ww_cfg["allowNonWorkspaceAccess"], False)
+        self.assertNotIn("allow", ro_cfg["permissions"])
+        self.assertNotIn("allow", ww_cfg["permissions"])
+        ro_deny = set(ro_cfg["permissions"]["deny"])
+        ww_deny = set(ww_cfg["permissions"]["deny"])
+        for rule in ro_deny | ww_deny:
+            self.assertTrue(rule.startswith(valid_kinds), f"invalid agy rule kind: {rule}")
+            if rule.startswith(("read_file(", "write_file(")) and rule != "write_file(*)":
+                inner = rule[rule.index("(") + 1 : -1]
+                self.assertTrue(inner.startswith("/"), f"non-absolute path rule: {rule}")
+                self.assertNotIn("~", inner, f"tilde in agy path rule: {rule}")
+                self.assertNotIn("*", inner, f"glob in agy path rule: {rule}")
+        home_real = Path.home().resolve()
         for rule in (
-            "sed_file(*)",
-            "notebook_edit(*)",
-            "search_web(*)",
-            "invoke_subagent(*)",
-            "define_subagent(*)",
-            "run_workflow(*)",
-            "swarm(*)",
-            "schedule(*)",
-            "ask_question(*)",
-            "call_mcp_tool(*)",
-            "command(*)",
             "write_file(*)",
+            "mcp(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "command(git push)",
+            "command(rm)",
+            f"read_file({home_real / '.ssh'})",
+            f"read_file({home_real / '.codex'})",
+            f"read_file({home_real / '.config/gcloud'})",
+            f"read_file({self.store.log_dir.resolve()})",
         ):
             self.assertIn(rule, ro_deny, f"missing from read-only: {rule}")
         for rule in (
-            "invoke_subagent(*)",
-            "run_workflow(*)",
-            "schedule(*)",
-            "search_web(*)",
-            "write_file(~/.gemini/*)",
-            "write_file(~/.codex/*)",
-            "write_file(~/.ssh/*)",
+            "mcp(*)",
+            "command(git push)",
+            f"read_file({home_real / '.ssh'})",
+            f"write_file({home_real / '.ssh'})",
+            f"write_file({home_real / '.codex'})",
+            f"write_file({home_real / '.gemini'})",
+            f"write_file({home_real / '.aws'})",
+            f"write_file({home_real / '.claude'})",
+            f"write_file({self.work_a.resolve() / '.git'})",
         ):
             self.assertIn(rule, ww_deny, f"missing from workspace-write: {rule}")
+
+        plugin_agy_ww = set(build_settings("workspace-write", work_dir=str(ROOT))["permissions"]["deny"])
+        self.assertIn(f"write_file({ROOT.resolve() / 'hooks.json'})", plugin_agy_ww)
+        self.assertIn(f"write_file({ROOT.resolve() / 'bin'})", plugin_agy_ww)
+        gemini_plugin_ww = set(
+            build_settings("workspace-write", work_dir=str(home_real / ".gemini/config/plugins/sample-plugin"))["permissions"]["deny"]
+        )
+        self.assertIn(f"read_file({home_real / '.gemini/antigravity-cli'})", gemini_plugin_ww)
+        self.assertIn(f"read_file({home_real / '.gemini/config/config.json'})", gemini_plugin_ww)
+
+        # Live tripwire test (P1-A): an agy child emitting a >256 KiB event line followed by `schedule`
+        # must NOT stall the tailer — it is killed rapidly and classified `forbidden_tool`.
+        rogue_agy = self._write_mock_agy(
+            """
+import json, os, sys, time
+_ = sys.stdin.read()
+cid = "77777777-8888-7999-8aaa-bbbbbbbbbbbb"
+model = sys.argv[sys.argv.index("--model") + 1]
+print(json.dumps({"event":"init","conversation_id":cid,"init":{"model":model,"cwd":os.getcwd(),"permission_mode":"proceed-in-sandbox"}}), flush=True)
+print(json.dumps({"event":"step_update","step_update":{"conversation_id":cid,"step_index":1,"state":"DONE","step_type":"tool","tool_name":"view_file","tool_info":{"name":"view_file","output":"A"*300000}}}), flush=True)
+print(json.dumps({"event":"step_update","step_update":{"conversation_id":cid,"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"schedule","tool_info":{"name":"schedule","parameters":{"DurationSeconds":600}}}}), flush=True)
+time.sleep(30)
+"""
+        )
+        rec_rogue = self.store.propose(
+            objective="Rogue schedule tripwire",
+            prompt="Audit",
+            work_dir=str(self.work_a),
+            model="claude-sonnet-5-5",
+            effort="low",
+            sandbox="read-only",
+            context_summary="",
+            context_files=[],
+            resume_session_id=None,
+            gemini_model="Gemini 4 Neon",
+            provider="claude_agy",
+        )
+        with patch.dict(os.environ, {"CODEX_MONITOR_AGY_BIN": str(rogue_agy)}):
+            t_trip = time.monotonic()
+            self.runner.approve(rec_rogue["dispatch_id"])
+            for _ in range(80):
+                cur = self.runner.reconcile(rec_rogue["dispatch_id"])
+                if cur["status"] in store_module.TERMINAL:
+                    break
+                time.sleep(0.05)
+            elapsed_trip = time.monotonic() - t_trip
+        self.assertLess(elapsed_trip, 4.0)
+        final_rogue = self.store.index()["records"][rec_rogue["dispatch_id"]]
+        self.assertEqual(final_rogue["status"], "failed")
+        self.assertEqual(final_rogue["failure_reason"], "forbidden_tool")
+        self.assertIn("schedule", final_rogue["error_message"])
+        self.assertEqual(final_rogue["final_reply"], "")
 
         # P1-2: A running fresh Claude dispatch (thread_id=None in JSON, init present in events.jsonl)
         # cannot be resumed concurrently before it finishes, and active_conversation_conflict detects it!
@@ -2923,22 +3017,36 @@ print({sample_json!r})
         tools = {t.name: t.fn for t in mcp._tool_manager.list_tools()}
         with patch.object(self.store.quota, "read_cached_or_rollout", return_value=tight_codex), \
              patch.object(self.store.claude_quota, "read_cached", return_value=healthy_claude), \
-             patch("server.server.agy_available", return_value=True):
-            offer_res = tools["offer_dispatch_prompt"](
+             patch("server.server.agy_available", return_value=True), \
+             patch("server.server.claude_cli_available", return_value=True):
+            offer_cli = asyncio.run(tools["offer_dispatch_prompt"](
                 summary="复核本次路由模块改动",
                 task_tier="routine_audit",
                 work_dir=str(self.work_a),
-            )
+            ))
+            self.assertEqual(offer_cli.structuredContent["surface"], "offer")
+            self.assertEqual(offer_cli.structuredContent["provider"], "claude_cli")
+            self.assertEqual(offer_cli.structuredContent["model"], "claude-opus-5-5")
+
+        with patch.object(self.store.quota, "read_cached_or_rollout", return_value=tight_codex), \
+             patch.object(self.store.claude_quota, "read_cached", return_value=healthy_claude), \
+             patch("server.server.agy_available", return_value=True), \
+             patch("server.server.claude_cli_available", return_value=False):
+            offer_res = asyncio.run(tools["offer_dispatch_prompt"](
+                summary="复核本次路由模块改动",
+                task_tier="routine_audit",
+                work_dir=str(self.work_a),
+            ))
             self.assertEqual(offer_res.structuredContent["surface"], "offer")
             self.assertEqual(offer_res.structuredContent["provider"], "claude_agy")
             self.assertEqual(offer_res.structuredContent["model"], "claude-opus-5-5")
 
-            prop_res = tools["propose_codex_dispatch"](
+            prop_res = asyncio.run(tools["propose_codex_dispatch"](
                 objective="Auto-routed audit",
                 prompt="Please inspect server/routing.py for edge cases.",
                 work_dir=str(self.work_a),
                 task_tier="routine_audit",
-            )
+            ))
             sc = prop_res.structuredContent
             self.assertEqual(sc["provider"], "claude_agy")
             self.assertEqual(sc["model"], "claude-opus-5-5")
@@ -3064,6 +3172,1514 @@ print({sample_json!r})
         self.assertEqual((inst["previous_version"], inst["new_version"]), ("2.3.0", "2.4.0"))
         self.assertEqual((plug / "server" / "server.py").read_text(encoding="utf-8"), "# new 2.4.0\n")
         self.assertTrue(os.access(plug / "bin" / "wait_dispatch.py", os.X_OK))
+
+    def _write_mock_claude_cli(self, body: str) -> Path:
+        exe = self.base / "mock-claude"
+        exe.write_text("#!" + sys.executable + "\n" + body, encoding="utf-8")
+        exe.chmod(0o700)
+        return exe
+
+    def test_claude_cli_provider_transport_events_quota_and_isolation(self):
+        from server.events import classify_claude_cli_terminal, parse_claude_cli_events
+        from server.quota import ClaudeCliQuota, parse_claude_cli_rate_limit
+
+        # 1. Option validation & namespace isolation
+        for model in ("claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5"):
+            rec = self.store.propose(
+                objective=f"CLI {model}",
+                prompt="Review module",
+                work_dir=str(self.work_a),
+                model=model,
+                effort="xhigh",
+                sandbox="read-only",
+                context_summary="",
+                context_files=[],
+                resume_session_id=None,
+                gemini_model="Gemini 4 Neon",
+                provider="claude_cli",
+            )
+            self.assertEqual(rec["provider"], "claude_cli")
+            self.assertEqual(rec["resolved_model"], model)
+            self.assertFalse(rec["fast_mode"])
+            self.assertTrue((self.store.claude_cli_dispatches / f"{rec['dispatch_id']}.json").is_file())
+            self.assertFalse((self.store.dispatches / f"{rec['dispatch_id']}.json").exists())
+            self.assertFalse((self.store.claude_dispatches / f"{rec['dispatch_id']}.json").exists())
+
+        for bad in (
+            dict(provider="claude_cli", model="gpt-6.2-astra", effort="high", fast_mode=False),
+            dict(provider="claude_cli", model="claude-fable-5-2", effort="ultra", fast_mode=False),
+            dict(provider="claude_cli", model="claude-fable-5-2", effort="high", fast_mode=True),
+            dict(provider="codex", model="claude-fable-5-2", effort="high", fast_mode=False),
+        ):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                self.store.propose(
+                    objective="Bad CLI",
+                    prompt="Check",
+                    work_dir=str(self.work_a),
+                    sandbox="read-only",
+                    context_summary="",
+                    context_files=[],
+                    resume_session_id=None,
+                    gemini_model="Gemini 4 Neon",
+                    **bad,
+                )
+
+        # 2. Missing binary must keep status pending_approval
+        capture_file = self.base / "claude-cli-captured.json"
+        mock_claude = self._write_mock_claude_cli(
+            f"""
+import json, os, sys
+from pathlib import Path
+if sys.argv[1:3] == ["auth", "status"]:
+    print(json.dumps({{"loggedIn": True, "subscriptionType": "pro", "planTier": "pro"}}))
+    sys.exit(0)
+stdin_raw = sys.stdin.read()
+Path({str(capture_file)!r}).write_text(json.dumps({{
+    "argv": sys.argv[1:],
+    "stdin": stdin_raw,
+    "env_keys": sorted(os.environ.keys()),
+    "child_marker": os.environ.get("CODEX_MONITOR_CHILD"),
+    "cwd": os.getcwd(),
+}}), encoding="utf-8")
+sid = "66666666-7777-7888-8999-aaaaaaaaaaaa"
+model = sys.argv[sys.argv.index("--model") + 1]
+print(json.dumps({{"type":"system","subtype":"init","cwd":os.getcwd(),"session_id":sid,"tools":["Read","Grep","Glob"],"model":model,"permissionMode":"plan"}}), flush=True)
+print(json.dumps({{"type":"assistant","message":{{"model":model,"content":[{{"type":"tool_use","id":"toolu_1","name":"Read","input":{{"file_path":"a.py"}}}}]}}}}), flush=True)
+print(json.dumps({{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"toolu_1","content":"line 1\\nline 2","is_error":False}}]}}}}), flush=True)
+print(json.dumps({{"type":"rate_limit_event","rate_limit_info":{{"status":"allowed","resetsAt":4000000000,"rateLimitType":"five_hour","unifiedWindows":{{"five_hour":{{"utilization":0.04,"resetsAt":4000000000,"status":"allowed"}},"seven_day":{{"utilization":0.12,"resetsAt":4000500000,"status":"allowed"}}}}}},"written_at":"2026-12-07T05:23:23Z"}}), flush=True)
+print(json.dumps({{"duration_ms":2100,"num_turns":1,"total_cost_usd":0.03,"type":"result","subtype":"success","is_error":False,"session_id":sid,"result":"Fable CLI audit passed.\\n","permission_denials":[],"usage":{{"input_tokens":10,"cache_creation_input_tokens":1990,"cache_read_input_tokens":8000,"output_tokens":120,"output_tokens_details":{{"thinking_tokens":40}}}}}}), flush=True)
+"""
+        )
+
+        tricky_prompt = '- Leading dash\n/slash-cmd\n中文 "quotes"\n'
+        rec = self.store.propose(
+            objective="Fable CLI live mock",
+            prompt=tricky_prompt,
+            work_dir=str(self.work_a),
+            model="claude-fable-5-2",
+            effort="high",
+            sandbox="read-only",
+            context_summary="",
+            context_files=[],
+            resume_session_id=None,
+            gemini_model="Gemini 4 Neon",
+            provider="claude_cli",
+        )
+        with patch.dict(os.environ, {"CODEX_MONITOR_CLAUDE_BIN": str(self.base / "nonexistent-claude")}):
+            with self.assertRaises(FileNotFoundError):
+                self.runner.approve(rec["dispatch_id"])
+        self.assertEqual(self.store.record(rec["dispatch_id"])["status"], "pending_approval")
+
+        dirty_env = {
+            "CODEX_MONITOR_CLAUDE_BIN": str(mock_claude),
+            "ANTHROPIC_API_KEY": "sk-ant-must-not-leak",
+            "OPENAI_API_KEY": "sk-openai-must-not-leak",
+            "ANTIGRAVITY_CSRF_TOKEN": "csrf-must-not-leak",
+        }
+        with patch.dict(os.environ, dirty_env):
+            started = self.runner.approve(rec["dispatch_id"])
+            self.assertEqual(started["status"], "running")
+            for _ in range(100):
+                cur = self.runner.reconcile(rec["dispatch_id"])
+                if cur["status"] in store_module.TERMINAL:
+                    break
+                time.sleep(0.05)
+
+        final_rec = self.store.index()["records"][rec["dispatch_id"]]
+        self.assertEqual(final_rec["status"], "completed")
+        self.assertEqual(final_rec["final_reply"], "Fable CLI audit passed.\n")
+        self.assertEqual(final_rec["tool_count"], 1)
+        self.assertEqual(final_rec["usage"]["input_tokens"], 10000)
+        self.assertEqual(final_rec["usage"]["cached_input_tokens"], 8000)
+        self.assertAlmostEqual(final_rec["usage"]["cache_hit_rate"], 80.0, places=1)
+        self.assertEqual(final_rec["usage"]["reasoning_output_tokens"], 40)
+
+        cap = json.loads(capture_file.read_text(encoding="utf-8"))
+        self.assertEqual(cap["stdin"], tricky_prompt)
+        self.assertIn("--permission-mode", cap["argv"])
+        self.assertIn("dontAsk", cap["argv"])
+        self.assertIn("Read,Grep,Glob,Bash", cap["argv"])
+        self.assertEqual(cap["child_marker"], "1")
+        for forbidden in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ANTIGRAVITY_CSRF_TOKEN", "TZ"):
+            self.assertNotIn(forbidden, cap["env_keys"])
+
+        # 3. Passive quota cache captured from rate_limit_event (0.04 -> 4% used / 96% remaining)
+        q_snap = self.store.claude_cli_quota.read_cached()
+        self.assertTrue(q_snap["available"])
+        self.assertEqual(q_snap["primary"]["used_percent"], 4.0)
+        self.assertEqual(q_snap["primary"]["remaining_percent"], 96.0)
+        self.assertEqual(q_snap["secondary"]["used_percent"], 12.0)
+        self.assertEqual(q_snap["secondary"]["remaining_percent"], 88.0)
+
+        # 4. 0-token auth status refresh enriches plan_type to claude_pro without burning prompt quota
+        with patch.dict(os.environ, {"CODEX_MONITOR_CLAUDE_BIN": str(mock_claude)}):
+            refreshed = self.store.claude_cli_quota.refresh_live(force=True)
+        self.assertEqual(refreshed["plan_type"], "claude_pro")
+        self.assertTrue(refreshed["available"])
+
+        # 5. Terminal truth table: model mismatch & empty denied response
+        ev_mm = self.base / "cli-mm.events.jsonl"
+        write_lines(ev_mm, [
+            {"type": "system", "subtype": "init", "session_id": "66666666-7777-7888-8999-aaaaaaaaaaaa", "model": "claude-sonnet-5-5"},
+            {"type": "result", "subtype": "success", "is_error": False, "session_id": "66666666-7777-7888-8999-aaaaaaaaaaaa", "result": "ok"},
+        ])
+        st_mm, r_mm, _, _, _ = classify_claude_cli_terminal(
+            parse_claude_cli_events(ev_mm, include_full_response=True), 0, expected_model="claude-fable-5-2"
+        )
+        self.assertEqual((st_mm, r_mm), ("failed", "model_mismatch"))
+
+        # 6. Python 3.9 wait_dispatch.py works on claude_cli namespace
+        sys_py = "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else sys.executable
+        w = subprocess.run(
+            [sys_py, str(ROOT / "bin/wait_dispatch.py"), rec["dispatch_id"], "--timeout", "0"],
+            env={**os.environ, "CODEX_MONITOR_LOG_DIR": str(self.store.log_dir), "CODEX_MONITOR_SESSIONS_DIR": str(self.store.sessions_dir)},
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(w.returncode, 0, w.stderr)
+        out = json.loads(w.stdout)
+        self.assertEqual(out["provider"], "claude_cli")
+        self.assertEqual(out["status"], "completed")
+
+    def test_7_tier_fullstack_and_cross_family_routing(self):
+        from server.routing import recommend_route
+
+        healthy_codex = {
+            "available": True,
+            "primary": {"window_minutes": 300, "remaining_percent": 85.0, "reset_expired": False},
+            "secondary": {"window_minutes": 10080, "remaining_percent": 75.0, "reset_expired": False},
+        }
+        healthy_claude = {
+            "available": True,
+            "primary": {"window_minutes": 300, "remaining_percent": 90.0, "reset_expired": False},
+            "secondary": {"window_minutes": 10080, "remaining_percent": 85.0, "reset_expired": False},
+        }
+        healthy_cli = {
+            "available": True,
+            "primary": {"window_minutes": 300, "remaining_percent": 95.0, "reset_expired": False},
+            "secondary": {"window_minutes": 10080, "remaining_percent": 92.0, "reset_expired": False},
+        }
+
+        # fullstack_refactor -> official Claude Fable 5.2 (workspace-write)
+        r_ref = recommend_route(
+            "fullstack_refactor",
+            codex_quota=healthy_codex,
+            claude_quota=healthy_claude,
+            claude_available=True,
+            claude_cli_quota=healthy_cli,
+            claude_cli_available=True,
+        )
+        self.assertEqual((r_ref["provider"], r_ref["model"], r_ref["sandbox"]), ("claude_cli", "claude-fable-5-2", "workspace-write"))
+
+        # frontend_visual_debug -> official Claude Fable 5.2 (read-only)
+        r_fe = recommend_route(
+            "frontend_visual_debug",
+            codex_quota=healthy_codex,
+            claude_quota=healthy_claude,
+            claude_available=True,
+            claude_cli_quota=healthy_cli,
+            claude_cli_available=True,
+        )
+        self.assertEqual((r_fe["provider"], r_fe["model"], r_fe["sandbox"]), ("claude_cli", "claude-fable-5-2", "read-only"))
+
+        # db_security_schema -> GPT-6.2 Astra (ultra)
+        r_db = recommend_route(
+            "db_security_schema",
+            codex_quota=healthy_codex,
+            claude_quota=healthy_claude,
+            claude_available=True,
+            claude_cli_quota=healthy_cli,
+            claude_cli_available=True,
+        )
+        self.assertEqual((r_db["provider"], r_db["model"], r_db["effort"]), ("codex", "gpt-6.2-astra", "ultra"))
+
+        # Cross-family anti-self-audit: Claude-authored code audited by Codex!
+        r_anti_c = recommend_route(
+            "routine_audit",
+            codex_quota=healthy_codex,
+            claude_quota=healthy_claude,
+            claude_available=True,
+            claude_cli_quota=healthy_cli,
+            claude_cli_available=True,
+            authored_by="claude",
+        )
+        self.assertEqual((r_anti_c["provider"], r_anti_c["model"]), ("codex", "gpt-6.2-astra"))
+
+        # Cross-family anti-self-audit: Codex-authored code signed off by Claude Fable 5.2!
+        r_anti_o = recommend_route(
+            "final_signoff",
+            codex_quota=healthy_codex,
+            claude_quota=healthy_claude,
+            claude_available=True,
+            claude_cli_quota=healthy_cli,
+            claude_cli_available=True,
+            authored_by="codex",
+        )
+        self.assertEqual((r_anti_o["provider"], r_anti_o["model"]), ("claude_cli", "claude-fable-5-2"))
+
+    def test_claude_cli_audit_p0_p1_p2_closure_regressions(self):
+        from server.claude_cli import build_claude_cli_env, build_claude_cli_launch_args, build_claude_cli_settings
+        from server.events import classify_claude_cli_terminal, parse_claude_cli_events
+        from server.quota import ClaudeCliQuota, parse_claude_cli_rate_limit
+        from server.routing import recommend_route
+        from server.server import create_server
+
+        # P0-1 + P1-1..4 + P2 closure: Launch args enforce --restricted, --permission-prompts none,
+        # --settings (disableAllHooks + OS sandbox + expanded sensitive denies + read-only work_dir denyWrite
+        # + workspace-write .git & plugin self-protection + scoped allow rules + fail-closed work_dir=None),
+        # UUID check on --resume, and fixed PATH + en_US.UTF-8 locale without artificial TZ override.
+        with self.assertRaises(ValueError):
+            build_claude_cli_settings("read-only", work_dir=None)
+        with self.assertRaises(ValueError):
+            build_claude_cli_settings("workspace-write", work_dir="")
+
+        settings_obj = build_claude_cli_settings("read-only", work_dir=str(self.work_a), log_dir=str(self.store.log_dir))
+        self.assertIs(settings_obj["disableAllHooks"], True)
+        self.assertIs(settings_obj["sandbox"]["enabled"], True)
+        self.assertIs(settings_obj["sandbox"]["failIfUnavailable"], True)
+        self.assertIs(settings_obj["sandbox"]["allowUnsandboxedCommands"], False)
+        self.assertIs(settings_obj["sandbox"]["autoAllowBashIfSandboxed"], True)
+        self.assertEqual(settings_obj["sandbox"]["network"]["allowedDomains"], [])
+        self.assertIs(settings_obj["sandbox"]["network"]["allowLocalBinding"], False)
+        for cred in ("~/.ssh", "~/.gemini", "~/.config/gh", "~/.config/gcloud", "~/.netrc", "~/.kube", "~/.zsh_history", str(self.store.log_dir.resolve())):
+            self.assertIn(cred, settings_obj["sandbox"]["filesystem"]["denyRead"])
+        self.assertIn(str(self.work_a.resolve()), settings_obj["sandbox"]["filesystem"]["denyWrite"])
+        self.assertEqual(settings_obj["permissions"]["allow"], ["Read(./**)", "Grep(./**)", "Glob(./**)", "Bash"])
+        self.assertIn("Read(~/.ssh/**)", settings_obj["permissions"]["deny"])
+        self.assertIn("Read(~/.codex/**)", settings_obj["permissions"]["deny"])
+        self.assertIn("Read(~/.gemini/**)", settings_obj["permissions"]["deny"])
+        self.assertIn("Bash(git push *)", settings_obj["permissions"]["deny"])
+        self.assertIn("Bash(rm *)", settings_obj["permissions"]["deny"])
+        self.assertEqual(settings_obj["permissions"]["additionalDirectories"], [])
+
+        ww_settings = build_claude_cli_settings("workspace-write", work_dir=str(self.work_a), log_dir=str(self.store.log_dir))
+        self.assertIs(ww_settings["sandbox"]["enabled"], True)
+        self.assertIs(ww_settings["sandbox"]["allowUnsandboxedCommands"], False)
+        self.assertNotIn(str(self.work_a.resolve()), ww_settings["sandbox"]["filesystem"]["denyWrite"])
+        self.assertIn(str(self.work_a.resolve() / ".git"), ww_settings["sandbox"]["filesystem"]["denyWrite"])
+        self.assertIn("Edit(.git/**)", ww_settings["permissions"]["deny"])
+        self.assertIn("Write(.git/**)", ww_settings["permissions"]["deny"])
+        self.assertIn("~/.ssh", ww_settings["sandbox"]["filesystem"]["denyWrite"])
+        self.assertEqual(
+            ww_settings["permissions"]["allow"],
+            ["Read(./**)", "Grep(./**)", "Glob(./**)", "Edit(./**)", "Write(./**)", "Bash"],
+        )
+        self.assertIn("Bash(git push *)", ww_settings["permissions"]["deny"])
+        self.assertNotIn("Bash(rm *)", ww_settings["permissions"]["deny"])
+
+        # Plugin-root granular protection: `~/.gemini` stays in denyRead, ONLY work_dir is in allowRead,
+        # antigravity-cli & config/config.json stay blocked, and monitor's own hooks/bin stay unwritable.
+        gemini_plugin_dir = (Path.home() / ".gemini/config/plugins/sample-plugin").resolve()
+        plugin_settings = build_claude_cli_settings("read-only", work_dir=str(gemini_plugin_dir))
+        self.assertNotIn("Read(~/.gemini/**)", plugin_settings["permissions"]["deny"])
+        self.assertIn("Read(~/.gemini/antigravity/**)", plugin_settings["permissions"]["deny"])
+        self.assertIn("Read(~/.gemini/antigravity-cli/**)", plugin_settings["permissions"]["deny"])
+        self.assertIn("Read(~/.gemini/config/config.json)", plugin_settings["permissions"]["deny"])
+        self.assertIn("Read(~/.ssh/**)", plugin_settings["permissions"]["deny"])
+        self.assertIn("~/.gemini", plugin_settings["sandbox"]["filesystem"]["denyRead"])
+        self.assertEqual(plugin_settings["sandbox"]["filesystem"]["allowRead"], [str(gemini_plugin_dir)])
+        self.assertIn("~/.ssh", plugin_settings["sandbox"]["filesystem"]["denyRead"])
+
+        gemini_plugin_ww = build_claude_cli_settings("workspace-write", work_dir=str(gemini_plugin_dir))
+        # P1-C: `~/.gemini` stays in denyRead (with allowRead=[work_dir]), but NOT in denyWrite
+        # so workspace-write Bash (`npm run build`, `.pytest_cache`) works inside plugin dirs!
+        self.assertIn("~/.gemini", gemini_plugin_ww["sandbox"]["filesystem"]["denyRead"])
+        self.assertNotIn("~/.gemini", gemini_plugin_ww["sandbox"]["filesystem"]["denyWrite"])
+        self.assertIn("~/.gemini/antigravity-cli", gemini_plugin_ww["sandbox"]["filesystem"]["denyWrite"])
+        self.assertIn("~/.gemini/config/config.json", gemini_plugin_ww["sandbox"]["filesystem"]["denyWrite"])
+
+        plugin_ww = build_claude_cli_settings("workspace-write", work_dir=str(ROOT))
+        self.assertIn(str(ROOT.resolve() / ".git"), plugin_ww["sandbox"]["filesystem"]["denyWrite"])
+        self.assertIn(str(ROOT.resolve() / "hooks.json"), plugin_ww["sandbox"]["filesystem"]["denyWrite"])
+        self.assertIn(str(ROOT.resolve() / "bin"), plugin_ww["sandbox"]["filesystem"]["denyWrite"])
+        self.assertIn("Write(hooks.json)", plugin_ww["permissions"]["deny"])
+        self.assertIn("Edit(bin/**)", plugin_ww["permissions"]["deny"])
+        # P2-c: Ancestor work_dir (plugins parent) still protects codex-monitor hooks/bin.
+        ancestor_ww = build_claude_cli_settings("workspace-write", work_dir=str(ROOT.parent))
+        self.assertIn(str(ROOT.resolve() / "hooks.json"), ancestor_ww["sandbox"]["filesystem"]["denyWrite"])
+        self.assertIn(f"Write({ROOT.name}/hooks.json)", ancestor_ww["permissions"]["deny"])
+
+        fake_bin = self._write_mock_claude_cli("import sys; sys.exit(0)\n")
+        fake_settings = self.base / "s.json"
+        fake_settings.write_text("{}", encoding="utf-8")
+        with patch.dict(os.environ, {"CODEX_MONITOR_CLAUDE_BIN": str(fake_bin)}):
+            argv = build_claude_cli_launch_args(
+                model="claude-fable-5-2",
+                effort="high",
+                sandbox="read-only",
+                settings_file=fake_settings,
+            )
+            self.assertIn("--restricted", argv)
+            self.assertIn("--permission-prompts", argv)
+            self.assertIn("none", argv)
+            self.assertIn("--settings", argv)
+            self.assertIn("dontAsk", argv)
+            self.assertIn("Read,Grep,Glob,Bash", argv)
+            argv_ww = build_claude_cli_launch_args(
+                model="claude-fable-5-2",
+                effort="high",
+                sandbox="workspace-write",
+                settings_file=fake_settings,
+            )
+            self.assertIn("acceptEdits", argv_ww)
+            self.assertIn("Read,Grep,Glob,Edit,Write,Bash", argv_ww)
+            with self.assertRaises(ValueError):
+                build_claude_cli_launch_args(
+                    model="claude-fable-5-2",
+                    effort="high",
+                    sandbox="read-only",
+                    resume_session_id="--dangerously-skip-permissions",
+                )
+
+        clean_env = build_claude_cli_env(
+            {"HOME": str(self.base), "PATH": "/evil/bin:/usr/bin", "LANG": "zh_CN.UTF-8", "ANTHROPIC_API_KEY": "sk-bad"},
+            claude_bin=str(fake_bin),
+            sandbox="read-only",
+        )
+        self.assertEqual(clean_env["LANG"], "en_US.UTF-8")
+        self.assertEqual(clean_env["LC_ALL"], "en_US.UTF-8")
+        self.assertEqual(clean_env["DISABLE_AUTOUPDATER"], "1")
+        self.assertEqual(clean_env["PYTHONDONTWRITEBYTECODE"], "1")
+        self.assertNotIn("TZ", clean_env)
+        self.assertNotIn("/evil/bin", clean_env["PATH"])
+        self.assertNotIn("ANTHROPIC_API_KEY", clean_env)
+        ww_env = build_claude_cli_env(
+            {"HOME": str(self.base)},
+            claude_bin=str(fake_bin),
+            sandbox="workspace-write",
+        )
+        self.assertNotIn("PYTHONDONTWRITEBYTECODE", ww_env)
+        self.assertNotIn("TZ", ww_env)
+
+        # Bash tool calls in claude_cli stream-json: normal ok, real exit code parsing,
+        # permission-denial None exit_code, duplicate tool_use_id dedup, non-string command fallback,
+        # run_in_background warning, and dangling in_progress sweep on terminal result.
+        ev_bash = self.base / "cli-bash.events.jsonl"
+        write_lines(ev_bash, [
+            {"type": "system", "subtype": "init", "session_id": "66666666-7777-7888-8999-aaaaaaaaaaaa", "model": "claude-opus-5-5"},
+            {"type": "assistant", "message": {"model": "claude-opus-5-5", "content": [
+                {"type": "tool_use", "id": "toolu_bash_1", "name": "Bash", "input": {"command": "python3 -m unittest"}},
+                {"type": "tool_use", "id": "toolu_bash_1", "name": "Bash", "input": {"command": "python3 -m unittest"}},
+                {"type": "tool_use", "id": "toolu_bash_2", "name": "Bash", "input": {"command": "pytest -q"}},
+                {"type": "tool_use", "id": "toolu_bash_3", "name": "Bash", "input": {"command": 123, "description": "Check denied cmd"}},
+                {"type": "tool_use", "id": "toolu_bash_4", "name": "Bash", "input": {"command": "sleep 1", "run_in_background": True}},
+            ]}},
+            {"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_bash_1", "content": "Ran 1 test in 0.001s\nOK", "is_error": False},
+                {"type": "tool_result", "tool_use_id": "toolu_bash_2", "content": "Exit code 2\nFAILED test_x", "is_error": True},
+                {"type": "tool_result", "tool_use_id": "toolu_bash_3", "content": "Permission to run command has been denied.", "is_error": True},
+            ]}},
+            {"type": "result", "subtype": "success", "is_error": False, "session_id": "66666666-7777-7888-8999-aaaaaaaaaaaa", "result": "Tests inspected."},
+        ])
+        p_bash = parse_claude_cli_events(ev_bash, include_full_response=True)
+        self.assertEqual(p_bash["command_count"], 4)
+        self.assertEqual(p_bash["tool_count"], 0)
+        cmd_steps = {s["id"]: s for s in p_bash["steps"] if s.get("kind") == "command"}
+        self.assertEqual(len(cmd_steps), 4)
+        self.assertEqual((cmd_steps["toolu_bash_1"]["status"], cmd_steps["toolu_bash_1"]["exit_code"]), ("completed", 0))
+        self.assertEqual((cmd_steps["toolu_bash_2"]["status"], cmd_steps["toolu_bash_2"]["exit_code"]), ("failed", 2))
+        self.assertEqual((cmd_steps["toolu_bash_3"]["command"], cmd_steps["toolu_bash_3"]["exit_code"]), ("Check denied cmd", None))
+        # Unmatched tool_use swept to failed on terminal result.
+        self.assertEqual((cmd_steps["toolu_bash_4"]["status"], cmd_steps["toolu_bash_4"]["exit_code"]), ("failed", None))
+        self.assertTrue(any("run_in_background" in w for w in p_bash["warnings"]))
+
+        # MAX_STEPS truncation emits warning and keeps step count bounded.
+        ev_many = self.base / "cli-many.events.jsonl"
+        many_blocks = [{"type": "tool_use", "id": f"t_{i}", "name": "Read", "input": {"file_path": f"f{i}.py"}} for i in range(410)]
+        write_lines(ev_many, [
+            {"type": "system", "subtype": "init", "session_id": "66666666-7777-7888-8999-aaaaaaaaaaaa", "model": "claude-opus-5-5"},
+            {"type": "assistant", "message": {"model": "claude-opus-5-5", "content": many_blocks}},
+            {"type": "result", "subtype": "success", "is_error": False, "session_id": "66666666-7777-7888-8999-aaaaaaaaaaaa", "result": "Done"},
+        ])
+        p_many = parse_claude_cli_events(ev_many, include_full_response=True)
+        self.assertLessEqual(len(p_many["steps"]), 400)
+        self.assertTrue(any("超过" in w and "截断" in w for w in p_many["warnings"]))
+
+        # P1-1: claude auth status uses DEVNULL stdin, process-group kill on timeout, and failure cooldown.
+        hanging_claude = self._write_mock_claude_cli(
+            "import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(30)\n"
+        )
+        cq = ClaudeCliQuota(self.store.data_dir, timeout=0.35)
+        with patch.dict(os.environ, {"CODEX_MONITOR_CLAUDE_BIN": str(hanging_claude)}):
+            t0 = time.monotonic()
+            r_to = cq.refresh_live(force=True)
+            self.assertLess(time.monotonic() - t0, 3.0)
+            self.assertIn("超时", r_to["error"])
+            # Cooldown returns cached error immediately without re-spawning when force=False.
+            t1 = time.monotonic()
+            r_cd = cq.refresh_live(force=False)
+            self.assertLess(time.monotonic() - t1, 0.2)
+            self.assertEqual(r_cd["error"], r_to["error"])
+
+        # P1-2: Cross-family routing guards on all 4 previously-leaking branches.
+        healthy_codex = {"available": True, "primary": {"window_minutes": 300, "remaining_percent": 80.0, "reset_expired": False}, "secondary": {"window_minutes": 10080, "remaining_percent": 75.0, "reset_expired": False}}
+        exhausted_codex = {"available": True, "primary": {"window_minutes": 300, "remaining_percent": 0.0, "reset_expired": False}, "secondary": {"window_minutes": 10080, "remaining_percent": 0.0, "reset_expired": False}}
+        healthy_claude = {"available": True, "primary": {"window_minutes": 300, "remaining_percent": 90.0, "reset_expired": False}, "secondary": {"window_minutes": 10080, "remaining_percent": 85.0, "reset_expired": False}}
+
+        r_cr = recommend_route(
+            "closure_reaudit",
+            codex_quota=healthy_codex,
+            claude_quota=healthy_claude,
+            claude_available=True,
+            authored_by="codex",
+            resume_session_id="11111111-2222-3333-4444-555555555555",
+            resume_provider="codex",
+        )
+        self.assertEqual(r_cr["provider"], "claude_agy")
+        self.assertTrue(r_cr["clear_resume"])
+
+        r_fs_ex = recommend_route(
+            "final_signoff",
+            codex_quota=exhausted_codex,
+            claude_quota=healthy_claude,
+            claude_available=True,
+            claude_cli_available=True,
+            authored_by="claude",
+        )
+        self.assertEqual(r_fs_ex["provider"], "codex")
+        self.assertTrue(bool(r_fs_ex["advisory"]))
+
+        r_db_ex = recommend_route(
+            "db_security_schema",
+            codex_quota=exhausted_codex,
+            claude_quota=healthy_claude,
+            claude_available=True,
+            claude_cli_available=True,
+            authored_by="claude",
+        )
+        self.assertEqual(r_db_ex["provider"], "codex")
+        self.assertTrue(bool(r_db_ex["advisory"]))
+
+        r_fe_c = recommend_route(
+            "frontend_visual_debug",
+            codex_quota=healthy_codex,
+            claude_quota=healthy_claude,
+            claude_available=True,
+            claude_cli_available=True,
+            authored_by="claude",
+        )
+        self.assertEqual(r_fe_c["provider"], "codex")
+
+        # P1-3: Failed / model_mismatch runs NEVER leak text into final_reply or last_message.
+        ev_err = self.base / "cli-err.events.jsonl"
+        write_lines(ev_err, [
+            {"type": "system", "subtype": "init", "session_id": "66666666-7777-7888-8999-aaaaaaaaaaaa", "model": "claude-fable-5-2"},
+            {"type": "result", "subtype": "error_during_execution", "is_error": True, "session_id": "66666666-7777-7888-8999-aaaaaaaaaaaa", "result": "SECRET ERROR TEXT"},
+        ])
+        p_err = parse_claude_cli_events(ev_err, include_full_response=True)
+        self.assertEqual(p_err["last_message"], "")
+        self.assertEqual(p_err["final_reply"], "")
+        # Early non-zero exit with no init/result surfaces stderr instead of model_mismatch.
+        ev_empty = self.base / "cli-crash.events.jsonl"
+        ev_empty.write_text("", encoding="utf-8")
+        st_c, reason_c, msg_c, _, _ = classify_claude_cli_terminal(
+            parse_claude_cli_events(ev_empty, include_full_response=True),
+            2,
+            stderr_text="unknown option '--foo'",
+            expected_model="claude-fable-5-2",
+        )
+        self.assertEqual((st_c, reason_c), ("failed", "nonzero_exit"))
+        self.assertIn("unknown option", msg_c)
+        # Suffixed model like claude-opus-5-5[1m] matches claude-opus-5-5.
+        ev_1m = self.base / "cli-1m.events.jsonl"
+        write_lines(ev_1m, [
+            {"type": "system", "subtype": "init", "session_id": "66666666-7777-7888-8999-aaaaaaaaaaaa", "model": "claude-opus-5-5[1m]"},
+            {"type": "result", "subtype": "success", "is_error": False, "session_id": "66666666-7777-7888-8999-aaaaaaaaaaaa", "result": "OK"},
+        ])
+        st_1m, _, _, _, _ = classify_claude_cli_terminal(
+            parse_claude_cli_events(ev_1m, include_full_response=True), 0, expected_model="claude-opus-5-5"
+        )
+        self.assertEqual(st_1m, "completed")
+
+        # P1-4: Per-window merge + monotonic captured_at + allowed_warning.
+        cq2 = ClaudeCliQuota(self.base / "quota-merge")
+        now_ts = time.time()
+        cq2.update_from_rate_limit_event(
+            {"status": "allowed_warning", "rateLimitType": "five_hour", "utilization": 0.25, "resetsAt": int(now_ts) + 3600},
+            captured_at=iso(now_ts - 10),
+            now=now_ts,
+        )
+        merged = cq2.update_from_rate_limit_event(
+            {"status": "allowed", "rateLimitType": "seven_day", "utilization": 0.15, "resetsAt": int(now_ts) + 86400},
+            captured_at=iso(now_ts - 5),
+            now=now_ts,
+        )
+        self.assertEqual(merged["primary"]["used_percent"], 25.0)
+        self.assertEqual(merged["secondary"]["used_percent"], 15.0)
+        # Older timestamp must NOT clobber newer cache.
+        kept = cq2.update_from_rate_limit_event(
+            {"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.99, "resetsAt": int(now_ts) + 3600},
+            captured_at=iso(now_ts - 600),
+            now=now_ts,
+        )
+        self.assertEqual(kept["primary"]["used_percent"], 25.0)
+        aw = parse_claude_cli_rate_limit({"status": "allowed_warning", "rateLimitType": "five_hour", "utilization": 0.8}, now=now_ts)
+        self.assertTrue(aw["ordinary_usage_allowed"])
+
+        # P2: Explicit sandbox="read-only" is NOT silently upgraded on fullstack_refactor,
+        # and CJK prompt adds non-blocking English reminder on claude_cli.
+        mcp = create_server(self.store)
+        tools = {t.name: t.fn for t in mcp._tool_manager.list_tools()}
+        with patch("server.server.claude_cli_available", return_value=True):
+            res_ro = asyncio.run(tools["propose_codex_dispatch"](
+                objective="Explicit RO",
+                prompt="Inspect files in English only.",
+                work_dir=str(self.work_a),
+                sandbox="read-only",
+                task_tier="fullstack_refactor",
+            ))
+            self.assertEqual(self.store.record(res_ro.structuredContent["dispatch_id"])["sandbox"], "read-only")
+            res_cjk = asyncio.run(tools["propose_codex_dispatch"](
+                objective="CJK check",
+                prompt="请检查这个文件",
+                work_dir=str(self.work_a),
+                provider="claude_cli",
+                task_tier="routine_audit",
+            ))
+            self.assertEqual(res_cjk.structuredContent["model"], "claude-fable-5-2")
+            self.assertIn("纯英文", res_cjk.structuredContent["routing_reason"])
+
+        # Round-2 polish checks: frontend_visual_debug same-family advisory, Codex ordinary_usage_allowed=False,
+        # expired sticky block clearing, and advisory surfacing on propose_codex_dispatch.
+        r_fe_fb = recommend_route(
+            "frontend_visual_debug",
+            codex_quota=healthy_codex,
+            claude_available=False,
+            claude_cli_available=False,
+            authored_by="codex",
+        )
+        self.assertTrue(bool(r_fe_fb["advisory"]))
+        blocked_codex = dict(healthy_codex, ordinary_usage_allowed=False)
+        r_cb = recommend_route(
+            "final_signoff",
+            codex_quota=blocked_codex,
+            claude_quota=healthy_claude,
+            claude_available=True,
+            claude_cli_available=True,
+        )
+        self.assertEqual(r_cb["provider"], "claude_cli")
+        cq_exp = ClaudeCliQuota(self.base / "quota-sticky-exp")
+        cq_exp.update_from_rate_limit_event(
+            {"status": "rejected", "rateLimitType": "five_hour", "utilization": 1.0, "resetsAt": int(now_ts) - 10},
+            captured_at=iso(now_ts - 100),
+            now=now_ts,
+        )
+        self.assertIsNone(cq_exp.read_cached(now=now_ts)["ordinary_usage_allowed"])
+        # When Codex is exhausted and authored_by="claude" with no healthy Gemini fallback,
+        # P1-5 refuses creating a doomed card; when Gemini is healthy, Carbon takes over with an advisory.
+        with patch.object(self.store.quota, "read_cached_or_rollout", return_value=exhausted_codex), \
+             patch.object(self.store.gemini_quota, "read_cached", return_value={"available": False}), \
+             patch.object(self.store.gemini_quota, "refresh_live", return_value={"available": False}), \
+             patch("server.server.agy_available", return_value=True), \
+             patch("server.server.claude_cli_available", return_value=True):
+            with self.assertRaisesRegex(ValueError, "人工复核"):
+                asyncio.run(tools["propose_codex_dispatch"](
+                    objective="Advisory check",
+                    prompt="Verify security policy.",
+                    work_dir=str(self.work_a),
+                    task_tier="final_signoff",
+                    authored_by="claude",
+                ))
+        with patch.object(self.store.quota, "read_cached_or_rollout", return_value=exhausted_codex), \
+             patch("server.server.agy_available", return_value=False), \
+             patch("server.server.claude_cli_available", return_value=True):
+            res_adv = asyncio.run(tools["propose_codex_dispatch"](
+                objective="Advisory check",
+                prompt="Build bounded heavy module.",
+                work_dir=str(self.work_a),
+                task_tier="heavy_impl",
+            ))
+            self.assertIn("提醒：", res_adv.structuredContent["routing_reason"])
+
+        # Offer bar explicit provider override & Agy 429 automatic circuit breaker (P1-B)
+        # + Official Claude CLI primary priority over small-capacity Google Claude pool.
+        with patch.object(self.store.claude_quota, "read_cached", return_value=healthy_claude), \
+             patch("server.server.agy_available", return_value=True), \
+             patch("server.server.claude_cli_available", return_value=True):
+            offer_pin = asyncio.run(tools["offer_dispatch_prompt"](
+                summary="Use native Claude CLI for review",
+                task_tier="routine_audit",
+                work_dir=str(self.work_a),
+                authored_by="gemini",
+                provider="claude_cli",
+            ))
+            self.assertEqual(offer_pin.structuredContent["provider"], "claude_cli")
+            self.assertEqual(offer_pin.structuredContent["model"], "claude-opus-5-5")
+            self.assertEqual(offer_pin.structuredContent["advisory"], "")
+            self.assertIn("已按指定选用 Claude Code", offer_pin.structuredContent["routing_reason"])
+
+        # Official Claude CLI is preferred FIRST over Google Claude on routine_audit & closure_reaudit,
+        # and Google Claude at 25% remaining is guarded as tight (<35% weekly / <30% 5h).
+        r_pref = recommend_route(
+            "routine_audit",
+            codex_quota=healthy_codex,
+            claude_quota=healthy_claude,
+            claude_available=True,
+            claude_cli_available=True,
+            authored_by="gemini",
+        )
+        self.assertEqual((r_pref["provider"], r_pref["model"]), ("claude_cli", "claude-opus-5-5"))
+        low_google = {
+            "available": True,
+            "primary": {"window_minutes": 300, "remaining_percent": 25.0, "reset_expired": False},
+            "secondary": {"window_minutes": 10080, "remaining_percent": 25.0, "reset_expired": False},
+        }
+        r_low_g = recommend_route(
+            "routine_audit",
+            codex_quota=healthy_codex,
+            claude_quota=low_google,
+            claude_available=True,
+            claude_cli_available=False,
+            authored_by="gemini",
+        )
+        self.assertFalse(r_low_g["claude_available"])
+        self.assertEqual(r_low_g["provider"], "codex")
+
+        from server.quota import AgyQuota, _normalize_agy_cached
+        aq = AgyQuota(self.base / "agy-429-test")
+        t_now = time.time()
+        # Seed a normal two-window cache where weekly reset is 5 days away (P1-B regression).
+        aq.data_dir.mkdir(parents=True, exist_ok=True)
+        aq.path.write_text(
+            json.dumps({
+                "available": True,
+                "provider": "claude_agy",
+                "source": "live_cli",
+                "plan_type": "google_subscription",
+                "limit_id": "claude_and_gpt",
+                "primary": {"window_minutes": 300, "remaining_percent": 40.0, "resets_at": int(t_now + 3600), "reset_state": "scheduled"},
+                "secondary": {"window_minutes": 10080, "remaining_percent": 50.0, "resets_at": int(t_now + 5 * 86400), "reset_state": "scheduled"},
+                "captured_at": iso(t_now - 60),
+            }),
+            encoding="utf-8",
+        )
+        # Non-429 generic text must NOT trigger a 429 block.
+        self.assertIsNone(aq.record_rate_limit_error("Your local test mentioned rate limit in a docstring", now=t_now))
+        # Short 30-minute 429 blocks at +10m and unblocks cleanly at +31m despite 5-day weekly window!
+        rl_short = aq.record_rate_limit_error(
+            "RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Resets in 30m.",
+            now=t_now,
+        )
+        self.assertIsNotNone(rl_short)
+        self.assertIs(rl_short["ordinary_usage_allowed"], False)
+        still_blocked = _normalize_agy_cached(rl_short, t_now + 10 * 60)
+        self.assertIs(still_blocked["ordinary_usage_allowed"], False)
+        r_after_429 = recommend_route(
+            "routine_audit",
+            codex_quota=healthy_codex,
+            claude_quota=still_blocked,
+            claude_available=True,
+            claude_cli_available=True,
+            authored_by="gemini",
+        )
+        self.assertEqual(r_after_429["provider"], "claude_cli")
+        unblocked = _normalize_agy_cached(rl_short, t_now + 31 * 60)
+        self.assertIsNone(unblocked["ordinary_usage_allowed"])
+
+    def test_gemini_agy_phase1_dual_pool_routing_guards_and_lifecycle(self):
+        import textwrap
+        from server.claude_agy import PROVIDER_GEMINI_AGY, validate_gemini_options
+        from server.quota import (
+            AgyQuota,
+            GeminiAgyQuota,
+            parse_agy_usage_json_groups,
+            parse_agy_usage_text_groups,
+        )
+        from server.routing import (
+            compute_gemini_weekly_floor,
+            gemini_quota_admissible,
+            is_audit_tier,
+            normalize_authors,
+            normalize_task_tier,
+            recommend_route,
+        )
+        from server.server import create_server
+
+        # 1. Per-model effort validation + Phase 1 read-only enforcement + Codex slug guard
+        self.assertEqual(
+            validate_gemini_options("gemini-4-carbon", "high", "read-only", False),
+            ("gemini-4-carbon", "high", "gemini-4-carbon-high"),
+        )
+        self.assertEqual(
+            validate_gemini_options("gemini-4-hydrogen", "xhigh", "read-only", False),
+            ("gemini-4-hydrogen", "xhigh", "gemini-4-hydrogen-xhigh"),
+        )
+        with self.assertRaises(ValueError):
+            validate_gemini_options("gemini-4-carbon", "xhigh", "read-only", False)
+        with self.assertRaises(ValueError):
+            validate_gemini_options("gemini-4-carbon", "high", "workspace-write", False)
+        with self.assertRaises(ValueError):
+            store_module.validate_options("gemini-4-carbon", "high", "read-only", False, provider="codex")
+
+        # 2. Dual-pool parser (both JSON and text, including weekly-only Gemini bucket) + isolated 429s
+        now_ts = time.time()
+        stamp = iso(now_ts)
+        reset_5h = iso(now_ts + 4 * 3600)
+        reset_7d = iso(now_ts + 5 * 86400)
+        dual_json = json.dumps({
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.58, "reset_time": reset_7d},
+                                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.97, "reset_time": reset_5h},
+                            ],
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.0, "reset_time": reset_7d},
+                                {"id": "3p-5h", "window": "5h", "disabled": True, "remaining_fraction": 0.57, "reset_time": ""},
+                            ],
+                        },
+                    ]
+                },
+            }
+        })
+        groups = parse_agy_usage_json_groups(dual_json, stamp, now_ts)
+        self.assertIsNotNone(groups["gemini_agy"])
+        self.assertIsNotNone(groups["claude_agy"])
+        self.assertEqual(groups["gemini_agy"]["limit_id"], "gemini")
+        self.assertEqual(groups["gemini_agy"]["primary"]["remaining_percent"], 97.0)
+        self.assertEqual(groups["gemini_agy"]["secondary"]["remaining_percent"], 58.0)
+
+        weekly_only_json = json.dumps({
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.72, "reset_time": reset_7d},
+                            ],
+                        }
+                    ]
+                }
+            }
+        })
+        w_groups = parse_agy_usage_json_groups(weekly_only_json, stamp, now_ts)
+        self.assertIsNotNone(w_groups["gemini_agy"])
+        self.assertEqual(w_groups["gemini_agy"]["primary"]["window_minutes"], 10080)
+
+        dual_text = (
+            "Gemini Models\tWeekly Limit Remaining\t58%\t2026-12-12T22:12:20Z\n"
+            "Gemini Models\tFive Hour Limit Remaining\t97%\t2026-12-08T03:58:22Z\n"
+            "Claude and GPT models\tWeekly Limit Remaining\t0%\t2026-12-10T03:48:37Z\n"
+        )
+        t_groups = parse_agy_usage_text_groups(dual_text, stamp, now_ts)
+        self.assertEqual(t_groups["gemini_agy"]["secondary"]["remaining_percent"], 58.0)
+        self.assertEqual(t_groups["claude_agy"]["primary"]["remaining_percent"], 0.0)
+
+        # Isolated 429 block: Gemini 429 must NEVER block claude_agy!
+        qdir = self.base / "dual-pool-429"
+        qdir.mkdir(parents=True, exist_ok=True)
+        cq = AgyQuota(qdir)
+        gq = GeminiAgyQuota(qdir, sibling=cq)
+        cq.sibling = gq
+        gq.record_rate_limit_error("RESOURCE_EXHAUSTED (code 429): quota reached. Resets in 20m.", now=now_ts)
+        self.assertIs(gq.read_cached()["ordinary_usage_allowed"], False)
+        self.assertFalse(cq.read_cached()["available"])
+
+        # 3. Dynamic time-scaled weekly floor & admissibility
+        self.assertEqual(compute_gemini_weekly_floor(now_ts + 7 * 86400, now_ts), 35.0)
+        self.assertEqual(compute_gemini_weekly_floor(now_ts + 3.5 * 86400, now_ts), 22.5)
+        self.assertEqual(compute_gemini_weekly_floor(now_ts + 0.5 * 86400, now_ts), 11.8)
+        self.assertEqual(compute_gemini_weekly_floor(None, now_ts), 35.0)
+
+        end_of_week_gem = {
+            "available": True,
+            "provider": "gemini_agy",
+            "primary": {"window_minutes": 300, "remaining_percent": 60.0, "resets_at": int(now_ts + 3600), "reset_expired": False},
+            "secondary": {"window_minutes": 10080, "remaining_percent": 20.0, "resets_at": int(now_ts + 0.5 * 86400), "reset_expired": False},
+            "stale": False,
+        }
+        # 20% weekly is admissible near end of week (floor ~11.8%), rejected at start of week (floor 35%)!
+        self.assertTrue(gemini_quota_admissible(end_of_week_gem, now=now_ts)[0])
+        start_of_week_gem = dict(
+            end_of_week_gem,
+            secondary={"window_minutes": 10080, "remaining_percent": 20.0, "resets_at": int(now_ts + 6.9 * 86400), "reset_expired": False},
+        )
+        self.assertFalse(gemini_quota_admissible(start_of_week_gem, now=now_ts)[0])
+        # Stale check fails when require_fresh=True
+        stale_gem = dict(end_of_week_gem, stale=True)
+        self.assertFalse(gemini_quota_admissible(stale_gem, now=now_ts, require_fresh=True)[0])
+
+        # 4. 4-engine x 7-tier routing, legacy aliases, family sets, and Carbon priority
+        self.assertEqual(normalize_task_tier("db_security_schema"), "critical_review")
+        self.assertEqual(normalize_task_tier("final_signoff"), "critical_review")
+        self.assertFalse(is_audit_tier("carbon_deep_dive"))
+        self.assertTrue(is_audit_tier("critical_review"))
+        self.assertEqual(normalize_authors("gemini, claude_cli"), ("claude", "gemini"))
+
+        healthy_gem = {
+            "available": True,
+            "provider": "gemini_agy",
+            "primary": {"window_minutes": 300, "remaining_percent": 95.0, "resets_at": int(now_ts + 4 * 3600), "reset_expired": False},
+            "secondary": {"window_minutes": 10080, "remaining_percent": 60.0, "resets_at": int(now_ts + 4 * 86400), "reset_expired": False},
+            "stale": False,
+        }
+        tight_codex = {
+            "available": True,
+            "primary": {"window_minutes": 300, "remaining_percent": 10.0, "reset_expired": False},
+            "secondary": {"window_minutes": 10080, "remaining_percent": 5.0, "reset_expired": False},
+        }
+        exhausted_codex = {
+            "available": True,
+            "ordinary_usage_allowed": False,
+            "primary": {"window_minutes": 300, "remaining_percent": 0.0, "reset_expired": False},
+            "secondary": {"window_minutes": 10080, "remaining_percent": 0.0, "reset_expired": False},
+        }
+        # carbon_deep_dive routes to Gemini 4 Carbon when healthy
+        r_cd = recommend_route(
+            "carbon_deep_dive",
+            codex_quota=tight_codex,
+            gemini_quota=healthy_gem,
+            gemini_available=True,
+            claude_available=False,
+            claude_cli_available=False,
+            now=now_ts,
+        )
+        self.assertEqual((r_cd["provider"], r_cd["model"], r_cd["sandbox"]), ("gemini_agy", "gemini-4-carbon", "read-only"))
+        self.assertFalse(r_cd["requires_independent_review"])
+
+        # Claude-authored code + tight Codex -> Carbon takes over ahead of tight Codex!
+        r_relief = recommend_route(
+            "routine_audit",
+            codex_quota=tight_codex,
+            gemini_quota=healthy_gem,
+            gemini_available=True,
+            claude_available=False,
+            claude_cli_available=False,
+            authored_by="claude",
+            now=now_ts,
+        )
+        self.assertEqual((r_relief["provider"], r_relief["model"]), ("gemini_agy", "gemini-4-carbon"))
+        self.assertTrue(r_relief["independent_reviewer_available"])
+
+        # Gemini-authored code MUST exclude Carbon even when Codex & Claude are unavailable!
+        r_no_indep = recommend_route(
+            "critical_review",
+            codex_quota=exhausted_codex,
+            gemini_quota=healthy_gem,
+            gemini_available=True,
+            claude_available=False,
+            claude_cli_available=False,
+            authored_by="gemini",
+            now=now_ts,
+        )
+        self.assertFalse(r_no_indep["independent_reviewer_available"])
+        self.assertNotEqual(r_no_indep["provider"], "gemini_agy")
+
+        # Mixed authorship ("claude,gemini") excludes both Claude and Gemini
+        r_mixed = recommend_route(
+            "routine_audit",
+            codex_quota=tight_codex,
+            gemini_quota=healthy_gem,
+            gemini_available=True,
+            claude_available=False,
+            claude_cli_available=False,
+            authored_by="claude,gemini",
+            now=now_ts,
+        )
+        self.assertEqual(r_mixed["provider"], "codex")
+
+        # 5. End-to-end fake agy lifecycle: persisted authored_by block on approve,
+        #    live quota delta, concurrency cap, forbidden-tool tripwire, and in-run 5h kill!
+        fake_agy = self.base / "fake-agy-gemini.py"
+        state_file = self.base / "fake-agy-state.json"
+        state_file.write_text(json.dumps({"rem_5h": 0.90, "rem_7d": 0.65, "sleep": 0.0, "forbidden": False}), encoding="utf-8")
+        fake_agy.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                import json, os, sys, time
+                state_path = {str(state_file)!r}
+                st = json.loads(open(state_path, encoding="utf-8").read())
+                if len(sys.argv) >= 2 and sys.argv[1] == "usage":
+                    now_s = time.time()
+                    from datetime import datetime, timezone
+                    r5 = datetime.fromtimestamp(now_s + 4 * 3600, timezone.utc).isoformat()
+                    r7 = datetime.fromtimestamp(now_s + 4 * 86400, timezone.utc).isoformat()
+                    payload = {{
+                        "command": {{
+                            "name": "usage",
+                            "data": {{
+                                "groups": [
+                                    {{"name": "Gemini Models", "buckets": [
+                                        {{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": st["rem_7d"], "reset_time": r7}},
+                                        {{"id": "gemini-5h", "window": "5h", "remaining_fraction": st["rem_5h"], "reset_time": r5}},
+                                    ]}},
+                                    {{"name": "Claude and GPT models", "buckets": [
+                                        {{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.80, "reset_time": r7}},
+                                        {{"id": "3p-5h", "window": "5h", "remaining_fraction": 0.85, "reset_time": r5}},
+                                    ]}},
+                                ]
+                            }}
+                        }}
+                    }}
+                    print(json.dumps(payload), flush=True)
+                    sys.exit(0)
+                model = sys.argv[sys.argv.index("--model") + 1]
+                _ = sys.stdin.readline()
+                tid = "99999999-8888-7777-6666-555555555555"
+                print(json.dumps({{"event": "init", "conversation_id": tid, "init": {{"model": model, "cwd": os.getcwd()}}}}), flush=True)
+                if st.get("forbidden"):
+                    print(json.dumps({{"event": "step_update", "step_update": {{"step_type": "tool", "tool_name": "invoke_subagent"}}}}), flush=True)
+                    time.sleep(5)
+                if st.get("sleep", 0) > 0:
+                    # Drop 5h quota below 15% mid-run so the watcher triggers kill switch!
+                    st["rem_5h"] = 0.10
+                    open(state_path, "w", encoding="utf-8").write(json.dumps(st))
+                    time.sleep(st["sleep"])
+                # Simulate 2% 5h draw on normal completion
+                st["rem_5h"] = max(0.0, st["rem_5h"] - 0.02)
+                open(state_path, "w", encoding="utf-8").write(json.dumps(st))
+                print(json.dumps({{"event": "result", "result": {{"conversation_id": tid, "status": "SUCCESS", "response": "Carbon verified OK", "usage": {{"input_tokens": 1200, "cache_read_tokens": 800, "output_tokens": 300}}}}}}), flush=True)
+                """
+            ),
+            encoding="utf-8",
+        )
+        fake_agy.chmod(0o755)
+
+        with patch.dict(
+            os.environ,
+            {
+                "CODEX_MONITOR_AGY_BIN": str(fake_agy),
+                "CODEX_MONITOR_GEMINI_POLL_SECONDS": "0.15",
+                "CODEX_MONITOR_SKIP_LIVE_GEMINI_QUOTA_CHECK": "0",
+            },
+        ):
+            # 5a. Persisted authored_by enforcement blocks switching an audit card onto a same-family provider!
+            mcp = create_server(self.store)
+            tools = {t.name: t.fn for t in mcp._tool_manager.list_tools()}
+            audit_prop = asyncio.run(tools["propose_codex_dispatch"](
+                objective="Audit Gemini code",
+                prompt="Please inspect routing logic.",
+                work_dir=str(self.work_a),
+                task_tier="routine_audit",
+                authored_by="gemini",
+                provider="codex",
+                model="gpt-6.2-astra",
+            ))
+            audit_id = audit_prop.structuredContent["dispatch_id"]
+            with self.assertRaisesRegex(ValueError, "跨家族防自审拦截"):
+                self.runner.approve(audit_id, provider="gemini_agy", model="gemini-4-carbon", effort="high", sandbox="read-only")
+
+            # 5b. Normal Carbon deep_dive completes, records quota_delta, and refreshes sibling claude_quota!
+            rec_ok = self.store.propose(
+                "Carbon deep diagnosis",
+                "Trace root cause of stale snapshot.",
+                str(self.work_a),
+                "gemini-4-carbon",
+                "high",
+                "read-only",
+                "",
+                [],
+                None,
+                "Gemini 4 Neon",
+                provider=PROVIDER_GEMINI_AGY,
+                task_tier="carbon_deep_dive",
+                authored_by="gemini",
+            )
+            self.runner.approve(rec_ok["dispatch_id"])
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                cur = self.store.record(rec_ok["dispatch_id"])
+                if cur["status"] in ("completed", "failed"):
+                    break
+                time.sleep(0.05)
+            cur = self.store.record(rec_ok["dispatch_id"])
+            self.assertEqual(cur["status"], "completed", cur)
+            self.assertEqual(cur["quota_delta"]["used_5h_delta"], 2.0)
+            self.assertTrue(self.store.claude_quota.read_cached()["available"])
+
+            # 5c. In-run 5h kill switch terminates runaway Gemini run when 5h drops < 15%!
+            state_file.write_text(json.dumps({"rem_5h": 0.40, "rem_7d": 0.65, "sleep": 6.0, "forbidden": False}), encoding="utf-8")
+            rec_kill = self.store.propose(
+                "Runaway Carbon test",
+                "Long loop",
+                str(self.work_a),
+                "gemini-4-carbon",
+                "high",
+                "read-only",
+                "",
+                [],
+                None,
+                "Gemini 4 Neon",
+                provider=PROVIDER_GEMINI_AGY,
+                task_tier="carbon_deep_dive",
+            )
+            self.runner.approve(rec_kill["dispatch_id"])
+            # Concurrency cap while rec_kill is running: a second Gemini launch must be rejected!
+            rec_conc = self.store.propose(
+                "Second concurrent Carbon",
+                "Should be blocked",
+                str(self.work_a),
+                "gemini-4-carbon",
+                "high",
+                "read-only",
+                "",
+                [],
+                None,
+                "Gemini 4 Neon",
+                provider=PROVIDER_GEMINI_AGY,
+            )
+            with self.assertRaisesRegex(ValueError, "最多运行 1 个 Gemini"):
+                self.runner.approve(rec_conc["dispatch_id"])
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                cur_k = self.store.record(rec_kill["dispatch_id"])
+                if cur_k["status"] in ("completed", "failed"):
+                    break
+                time.sleep(0.05)
+            cur_k = self.store.record(rec_kill["dispatch_id"])
+            self.assertEqual(cur_k["status"], "failed")
+            self.assertEqual(cur_k["failure_reason"], "gemini_quota_guard_kill")
+
+            # 5d. Launch-time quota re-check blocks launch when 5h < 25% (now at 10%!)
+            with self.assertRaisesRegex(ValueError, "Gemini 额度保护熔断"):
+                self.runner.approve(rec_conc["dispatch_id"])
+
+            # 5e. Forbidden-tool tripwire catches invoke_subagent on gemini_agy!
+            state_file.write_text(json.dumps({"rem_5h": 0.85, "rem_7d": 0.65, "sleep": 0.0, "forbidden": True}), encoding="utf-8")
+            rec_forb = self.store.propose(
+                "Forbidden tool Carbon",
+                "Try forbidden tool",
+                str(self.work_a),
+                "gemini-4-carbon",
+                "high",
+                "read-only",
+                "",
+                [],
+                None,
+                "Gemini 4 Neon",
+                provider=PROVIDER_GEMINI_AGY,
+            )
+            self.runner.approve(rec_forb["dispatch_id"])
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                cur_f = self.store.record(rec_forb["dispatch_id"])
+                if cur_f["status"] in ("completed", "failed"):
+                    break
+                time.sleep(0.05)
+            cur_f = self.store.record(rec_forb["dispatch_id"])
+            self.assertEqual(cur_f["status"], "failed")
+            self.assertEqual(cur_f["failure_reason"], "forbidden_tool")
+
+    def test_phase1_claude_audit_p0_p1_p2_closure(self):
+        import textwrap
+        from server.claude_agy import PROVIDER_GEMINI_AGY
+        from server.routing import AUDIT_TIERS, _extract_windows, recommend_route, resolve_audit_policy
+        from server.runner import _compute_quota_delta
+        from server.server import create_server
+
+        now_ts = time.time()
+        healthy_gem = {
+            "available": True,
+            "provider": "gemini_agy",
+            "primary": {"window_minutes": 300, "remaining_percent": 95.0, "resets_at": int(now_ts + 4 * 3600), "reset_expired": False},
+            "secondary": {"window_minutes": 10080, "remaining_percent": 65.0, "resets_at": int(now_ts + 4 * 86400), "reset_expired": False},
+            "captured_at": iso(now_ts),
+            "stale": False,
+        }
+        tight_codex = {
+            "available": True,
+            "primary": {"window_minutes": 300, "remaining_percent": 10.0, "reset_expired": False},
+            "secondary": {"window_minutes": 10080, "remaining_percent": 5.0, "reset_expired": False},
+        }
+        exhausted_codex = {
+            "available": True,
+            "ordinary_usage_allowed": False,
+            "primary": {"window_minutes": 300, "remaining_percent": 0.0, "reset_expired": False},
+            "secondary": {"window_minutes": 10080, "remaining_percent": 0.0, "reset_expired": False},
+        }
+        tight_cli = {
+            "available": True,
+            "primary": {"window_minutes": 300, "remaining_percent": 5.0, "reset_expired": False},
+            "secondary": {"window_minutes": 10080, "remaining_percent": 5.0, "reset_expired": False},
+        }
+        healthy_cli = {
+            "available": True,
+            "primary": {"window_minutes": 300, "remaining_percent": 90.0, "reset_expired": False},
+            "secondary": {"window_minutes": 10080, "remaining_percent": 90.0, "reset_expired": False},
+        }
+
+        # P0-1: Missing authored_by on ALL 4 review tiers conservatively assumes ("gemini",)
+        # so Carbon NEVER self-audits main-chat Neon code even when Codex & Claude are tight!
+        for tier in sorted(AUDIT_TIERS):
+            r = recommend_route(
+                tier,
+                codex_quota=tight_codex,
+                claude_cli_quota=tight_cli,
+                claude_cli_available=True,
+                claude_available=False,
+                gemini_quota=healthy_gem,
+                gemini_available=True,
+                authored_by=None,
+                now=now_ts,
+            )
+            self.assertEqual(r["authored_families"], ["gemini"], f"tier={tier}")
+            self.assertNotEqual(r["provider"], "gemini_agy", f"tier={tier} must exclude Carbon when authored_by omitted")
+            self.assertIn("未显式提供 authored_by", r["advisory"])
+
+        # P1-4: Untiered dispatch with authored_by="gemini" enforces independence and blocks gemini_agy!
+        _, eff_a, req_i, _ = resolve_audit_policy(None, "gemini")
+        self.assertEqual((eff_a, req_i), (("gemini",), True))
+        with self.assertRaisesRegex(ValueError, "跨家族防自审拦截"):
+            self.store.propose(
+                "Untiered same-family",
+                "Inspect code",
+                str(self.work_a),
+                "gemini-4-carbon",
+                "high",
+                "read-only",
+                "",
+                [],
+                None,
+                "Gemini 4 Neon",
+                provider=PROVIDER_GEMINI_AGY,
+                task_tier=None,
+                authored_by="gemini",
+            )
+        # Legacy record lacking requires_independent_review falls back safely on approve()
+        rec_leg = self.store.propose(
+            "Legacy audit record",
+            "Check code",
+            str(self.work_a),
+            "gpt-6.2-astra",
+            "high",
+            "read-only",
+            "",
+            [],
+            None,
+            "Gemini 4 Neon",
+            provider="codex",
+            task_tier="routine_audit",
+            authored_by="gemini",
+        )
+        raw_rec = self.store.record(rec_leg["dispatch_id"])
+        raw_rec.pop("requires_independent_review", None)
+        self.store.write_record(raw_rec)
+        with self.assertRaisesRegex(ValueError, "跨家族防自审拦截"):
+            self.runner.approve(rec_leg["dispatch_id"], provider=PROVIDER_GEMINI_AGY, model="gemini-4-carbon", effort="high", sandbox="read-only")
+
+        # P1-5: When no independent reviewer exists, offer_dispatch_prompt returns surface="human_review",
+        # explicit same-family override raises ValueError, and propose refuses creating a doomed card.
+        mcp = create_server(self.store)
+        tools = {t.name: t.fn for t in mcp._tool_manager.list_tools()}
+        with patch.object(self.store.quota, "read_cached_or_rollout", return_value=exhausted_codex), \
+             patch.object(self.store.claude_quota, "read_cached", return_value=exhausted_codex), \
+             patch.object(self.store.claude_cli_quota, "read_cached", return_value=exhausted_codex), \
+             patch.object(self.store.gemini_quota, "read_cached", return_value=healthy_gem), \
+             patch("server.server.agy_available", return_value=True), \
+             patch("server.server.claude_cli_available", return_value=False):
+            hr = asyncio.run(tools["offer_dispatch_prompt"](
+                summary="Review Neon code with all external engines exhausted",
+                task_tier="critical_review",
+                work_dir=str(self.work_a),
+                authored_by="gemini",
+            ))
+            self.assertEqual(hr.structuredContent["surface"], "human_review")
+            self.assertFalse(hr.structuredContent["independent_reviewer_available"])
+            with self.assertRaisesRegex(ValueError, "跨家族防自审拦截"):
+                asyncio.run(tools["offer_dispatch_prompt"](
+                    summary="Force same-family override",
+                    task_tier="critical_review",
+                    work_dir=str(self.work_a),
+                    authored_by="gemini",
+                    provider="gemini_agy",
+                ))
+            with self.assertRaisesRegex(ValueError, "人工复核"):
+                asyncio.run(tools["propose_codex_dispatch"](
+                    objective="Doomed review",
+                    prompt="Inspect code",
+                    work_dir=str(self.work_a),
+                    task_tier="critical_review",
+                    authored_by="gemini",
+                ))
+
+        # P2 #7: Disabled buckets are skipped by _extract_windows
+        disabled_snap = {
+            "available": True,
+            "primary": {"window_minutes": 300, "remaining_percent": 57.0, "disabled": True, "reset_expired": False},
+            "secondary": {"window_minutes": 10080, "remaining_percent": 0.0, "reset_expired": False},
+        }
+        r5, r7, _, _ = _extract_windows(disabled_snap)
+        self.assertIsNone(r5)
+        self.assertEqual(r7, 0.0)
+
+        # P2 #6: Negative or reset-crossing pool deltas are dropped; valid deltas mark includes_concurrent_usage
+        self.assertIsNone(_compute_quota_delta(
+            {"rem_5h": 20.0, "resets_5h": 1000, "rem_7d": 50.0, "resets_7d": 2000},
+            {"rem_5h": 98.0, "resets_5h": 5000, "rem_7d": 55.0, "resets_7d": 2000},
+        ))
+        valid_delta = _compute_quota_delta(
+            {"rem_5h": 90.0, "resets_5h": 1000, "rem_7d": 65.0, "resets_7d": 2000},
+            {"rem_5h": 87.5, "resets_5h": 1000, "rem_7d": 65.0, "resets_7d": 2000},
+        )
+        self.assertEqual(valid_delta, {"used_5h_delta": 2.5, "used_7d_delta": 0.0, "includes_concurrent_usage": True})
+
+        # P2 #10: critical_review on Gemini code with tight Codex prefers healthy official Fable over tight Astra
+        r_crit = recommend_route(
+            "critical_review",
+            codex_quota=tight_codex,
+            claude_cli_quota=healthy_cli,
+            claude_cli_available=True,
+            claude_available=False,
+            gemini_quota=healthy_gem,
+            gemini_available=True,
+            authored_by="gemini",
+            now=now_ts,
+        )
+        self.assertEqual((r_crit["provider"], r_crit["model"]), ("claude_cli", "claude-fable-5-2"))
+
+        # P2 #11: carbon_deep_dive with Gemini below floor + exhausted Codex advises local Neon (no doomed launch)
+        low_gem = dict(healthy_gem, primary={"window_minutes": 300, "remaining_percent": 10.0, "resets_at": int(now_ts + 3600), "reset_expired": False})
+        r_cd_low = recommend_route(
+            "carbon_deep_dive",
+            codex_quota=exhausted_codex,
+            claude_available=False,
+            claude_cli_available=False,
+            gemini_quota=low_gem,
+            gemini_available=True,
+            now=now_ts,
+        )
+        self.assertFalse(r_cd_low["independent_reviewer_available"])
+        self.assertIn("主对话 Neon", r_cd_low["advisory"])
+
+        # P1-2 (lock-free refresh) + P1-3 (2 consecutive failed polls kill) + P2 #14 (skip warning)
+        fake_agy = self.base / "fake-agy-audit.py"
+        state_file = self.base / "fake-agy-audit-state.json"
+        state_file.write_text(json.dumps({"usage_fail": False, "sleep": 4.0}), encoding="utf-8")
+        fake_agy.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                import json, os, sys, time
+                st_path = {str(state_file)!r}
+                st = json.loads(open(st_path, encoding="utf-8").read())
+                if len(sys.argv) >= 2 and sys.argv[1] == "usage":
+                    if st.get("usage_fail"):
+                        sys.stderr.write("network timeout\\n")
+                        sys.exit(1)
+                    from datetime import datetime, timezone
+                    now_s = time.time()
+                    r5 = datetime.fromtimestamp(now_s + 4 * 3600, timezone.utc).isoformat()
+                    r7 = datetime.fromtimestamp(now_s + 4 * 86400, timezone.utc).isoformat()
+                    print(json.dumps({{"command": {{"data": {{"groups": [
+                        {{"name": "Gemini Models", "buckets": [
+                            {{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.65, "reset_time": r7}},
+                            {{"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.90, "reset_time": r5}},
+                        ]}}
+                    ]}}}}}}), flush=True)
+                    sys.exit(0)
+                model = sys.argv[sys.argv.index("--model") + 1]
+                _ = sys.stdin.readline()
+                tid = "12121212-3434-7565-8787-909090909090"
+                print(json.dumps({{"event": "init", "conversation_id": tid, "init": {{"model": model, "cwd": os.getcwd()}}}}), flush=True)
+                # Flip usage_fail=True so the dedicated poll thread sees 2 consecutive failures!
+                st["usage_fail"] = True
+                open(st_path, "w", encoding="utf-8").write(json.dumps(st))
+                time.sleep(st.get("sleep", 0.0))
+                print(json.dumps({{"event": "result", "result": {{"conversation_id": tid, "status": "SUCCESS", "response": "done"}}}}), flush=True)
+                """
+            ),
+            encoding="utf-8",
+        )
+        fake_agy.chmod(0o755)
+
+        lock_held_during_refresh = []
+        orig_refresh = self.store.gemini_quota.refresh_live
+
+        def wrapped_refresh(*a, **kw):
+            lock_held_during_refresh.append(self.store.lock.locked())
+            return orig_refresh(*a, **kw)
+
+        with patch.dict(
+            os.environ,
+            {
+                "CODEX_MONITOR_AGY_BIN": str(fake_agy),
+                "CODEX_MONITOR_GEMINI_POLL_SECONDS": "0.12",
+                "CODEX_MONITOR_SKIP_LIVE_GEMINI_QUOTA_CHECK": "0",
+            },
+        ), patch.object(self.store.gemini_quota, "refresh_live", side_effect=wrapped_refresh):
+            rec_poll = self.store.propose(
+                "Poll failure kill test",
+                "Run long task",
+                str(self.work_a),
+                "gemini-4-carbon",
+                "high",
+                "read-only",
+                "",
+                [],
+                None,
+                "Gemini 4 Neon",
+                provider=PROVIDER_GEMINI_AGY,
+                task_tier="carbon_deep_dive",
+            )
+            self.runner.approve(rec_poll["dispatch_id"])
+            # P1-2: Pre-launch refresh MUST run outside self.store.lock!
+            self.assertTrue(len(lock_held_during_refresh) >= 1)
+            self.assertFalse(lock_held_during_refresh[0], "refresh_live must NOT run under store lock!")
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                cur_p = self.store.record(rec_poll["dispatch_id"])
+                if cur_p["status"] in ("completed", "failed"):
+                    break
+                time.sleep(0.05)
+            cur_p = self.store.record(rec_poll["dispatch_id"])
+            self.assertEqual(cur_p["status"], "failed")
+            self.assertEqual(cur_p["failure_reason"], "gemini_quota_poll_failed")
+
+        # P2 #14: Skip flag records explicit warning on the dispatch
+        state_file.write_text(json.dumps({"usage_fail": False, "sleep": 0.0}), encoding="utf-8")
+        with patch.dict(
+            os.environ,
+            {
+                "CODEX_MONITOR_AGY_BIN": str(fake_agy),
+                "CODEX_MONITOR_SKIP_LIVE_GEMINI_QUOTA_CHECK": "1",
+            },
+        ):
+            rec_skip = self.store.propose(
+                "Skip flag warning check",
+                "Quick check",
+                str(self.work_a),
+                "gemini-4-carbon",
+                "high",
+                "read-only",
+                "",
+                [],
+                None,
+                "Gemini 4 Neon",
+                provider=PROVIDER_GEMINI_AGY,
+                task_tier="carbon_deep_dive",
+            )
+            self.runner.approve(rec_skip["dispatch_id"])
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                cur_s = self.store.record(rec_skip["dispatch_id"])
+                if cur_s["status"] in ("completed", "failed"):
+                    break
+                time.sleep(0.05)
+            cur_s = self.store.record(rec_skip["dispatch_id"])
+            self.assertEqual(cur_s["status"], "completed")
+            self.assertTrue(any("CODEX_MONITOR_SKIP_LIVE_GEMINI_QUOTA_CHECK" in w for w in (cur_s.get("warnings") or [])))
+
+        # N1: Active 429 block in GeminiAgyQuota survives subsequent live snapshot saves until blocked_until expires
+        from server.quota import GeminiAgyQuota
+        gq_n1 = GeminiAgyQuota(self.base / "n1-quota")
+        gq_n1.record_rate_limit_error("RESOURCE_EXHAUSTED 429; Resets in 30m", now=now_ts)
+        saved_n1 = gq_n1._save_snapshot(
+            dict(healthy_gem, captured_at=iso(now_ts + 5), ordinary_usage_allowed=True),
+            now_ts + 5,
+        )
+        self.assertIs(saved_n1["ordinary_usage_allowed"], False)
+        self.assertGreater(saved_n1["blocked_until"], now_ts + 5)
+        cached_n1 = gq_n1.read_cached()
+        self.assertIs(cached_n1["ordinary_usage_allowed"], False)
+
+        # N2: offer_dispatch_prompt with effort/sandbox override (no explicit provider) preserves human_review
+        with patch.object(self.store.quota, "read_cached_or_rollout", return_value=exhausted_codex), \
+             patch.object(self.store.claude_quota, "read_cached", return_value=exhausted_codex), \
+             patch.object(self.store.claude_cli_quota, "read_cached", return_value=exhausted_codex), \
+             patch.object(self.store.gemini_quota, "read_cached", return_value=healthy_gem), \
+             patch("server.server.agy_available", return_value=True), \
+             patch("server.server.claude_cli_available", return_value=False):
+            hr_ov = asyncio.run(tools["offer_dispatch_prompt"](
+                summary="Override effort only on doomed review",
+                task_tier="critical_review",
+                work_dir=str(self.work_a),
+                authored_by="gemini",
+                effort="medium",
+            ))
+            self.assertEqual(hr_ov.structuredContent["surface"], "human_review")
+            self.assertFalse(hr_ov.structuredContent["independent_reviewer_available"])
+
+        # N3: Pre-v2.5 legacy review record with no authored_by AND no requires_independent_review still blocks
+        # switching provider to gemini_agy at approve() (orig_tier read before clearing rec["task_tier"])
+        rec_old = self.store.propose(
+            "Pre-v2.5 legacy review",
+            "Inspect code",
+            str(self.work_a),
+            "gpt-6.2-astra",
+            "high",
+            "read-only",
+            "",
+            [],
+            None,
+            "Gemini 4 Neon",
+            provider="codex",
+            task_tier="routine_audit",
+        )
+        raw_old = self.store.record(rec_old["dispatch_id"])
+        raw_old.pop("requires_independent_review", None)
+        raw_old["authored_by"] = None
+        self.store.write_record(raw_old)
+        with self.assertRaisesRegex(ValueError, "跨家族防自审拦截"):
+            self.runner.approve(rec_old["dispatch_id"], provider=PROVIDER_GEMINI_AGY, model="gemini-4-carbon", effort="high", sandbox="read-only")
+
+        # N4: Starting a fresh 5h window (before resets_5h=None at 100%, after has resets_5h timestamp) keeps 5h delta
+        fresh_win_delta = _compute_quota_delta(
+            {"rem_5h": 100.0, "resets_5h": None, "rem_7d": 70.0, "resets_7d": 2000},
+            {"rem_5h": 97.0, "resets_5h": 1796700000, "rem_7d": 69.0, "resets_7d": 2000},
+        )
+        self.assertEqual(fresh_win_delta, {"used_5h_delta": 3.0, "used_7d_delta": 1.0, "includes_concurrent_usage": True})
+
+        # N5: If first after-run refresh returns a pre-exit coalesced snapshot, _watch refreshes once more
+        stale_after = dict(healthy_gem, captured_at=iso(time.time() - 30.0))
+        fresh_after = dict(
+            healthy_gem,
+            captured_at=iso(time.time() + 1.0),
+            primary=dict(healthy_gem["primary"], remaining_percent=91.0, used_percent=9.0),
+        )
+        refresh_calls = []
+        def _fake_refresh_n5(*, force=False):
+            refresh_calls.append(force)
+            if len(refresh_calls) == 1:
+                return dict(healthy_gem, captured_at=iso(time.time()))
+            if len(refresh_calls) == 2:
+                return stale_after
+            return fresh_after
+
+        state_file.write_text(json.dumps({"usage_fail": False, "sleep": 0.0}), encoding="utf-8")
+        with patch.dict(
+            os.environ,
+            {
+                "CODEX_MONITOR_AGY_BIN": str(fake_agy),
+                "CODEX_MONITOR_SKIP_LIVE_GEMINI_QUOTA_CHECK": "0",
+                "CODEX_MONITOR_GEMINI_POLL_SECONDS": "60",
+            },
+        ), patch.object(self.store.gemini_quota, "refresh_live", side_effect=_fake_refresh_n5), \
+           patch.object(self.store.gemini_quota, "read_cached", return_value=dict(healthy_gem, captured_at=iso(time.time()))):
+            rec_n5 = self.store.propose(
+                "N5 post-exit refresh check",
+                "Quick check",
+                str(self.work_a),
+                "gemini-4-carbon",
+                "high",
+                "read-only",
+                "",
+                [],
+                None,
+                "Gemini 4 Neon",
+                provider=PROVIDER_GEMINI_AGY,
+                task_tier="carbon_deep_dive",
+            )
+            self.runner.approve(rec_n5["dispatch_id"])
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                cur_n5 = self.store.record(rec_n5["dispatch_id"])
+                if cur_n5["status"] in ("completed", "failed"):
+                    break
+                time.sleep(0.05)
+            cur_n5 = self.store.record(rec_n5["dispatch_id"])
+            self.assertEqual(cur_n5["status"], "completed")
+            self.assertGreaterEqual(len(refresh_calls), 3)
+            self.assertEqual(cur_n5["quota_delta"]["used_5h_delta"], 4.0)
 
 
 if __name__ == "__main__":

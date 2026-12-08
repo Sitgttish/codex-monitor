@@ -1,9 +1,9 @@
-"""File-backed index of Gemini dispatches (Codex + Claude via agy).
+"""File-backed index of Gemini dispatches (Codex + Claude via agy + Official Claude CLI).
 
 Reading the index never creates files. Legacy Codex records and paths remain
-100% backward compatible; Claude records live in the additive `claude_agy/`
-subtree so older live processes (such as an un-reloaded bridge) cannot misread
-or approve a Claude proposal through Codex.
+100% backward compatible; Claude (agy) records live in `claude_agy/` and
+official Claude Code CLI records live in `claude_cli/` so older live processes
+cannot misread or cross-approve proposals across engines.
 """
 
 from __future__ import annotations
@@ -25,15 +25,30 @@ from pathlib import Path
 
 from .claude_agy import (
     CLAUDE_EFFORTS,
+    GEMINI_ALL_EFFORTS,
     PROVIDER_CLAUDE_AGY,
+    PROVIDER_CLAUDE_CLI,
     PROVIDER_CODEX,
+    PROVIDER_GEMINI_AGY,
     PROVIDERS,
     agy_available,
     claude_models_catalog,
+    gemini_models_catalog,
+    is_agy_provider,
     is_claude_model_slug,
+    is_gemini_model_slug,
     normalize_provider,
+    provider_family,
     validate_claude_options,
     validate_claude_prompt,
+    validate_gemini_options,
+)
+from .claude_cli import (
+    CLAUDE_CLI_EFFORTS,
+    CLAUDE_CLI_MAX_PROMPT_BYTES,
+    claude_cli_available,
+    claude_cli_models_catalog,
+    validate_claude_cli_options,
 )
 from .events import (
     OUTPUT_LIMIT,
@@ -41,13 +56,15 @@ from .events import (
     THREAD,
     clip,
     objects,
+    parse_claude_cli_events,
     parse_claude_events,
     parse_events,
     parse_iso_timestamp,
     read_preview_with_flag,
     wire_size,
 )
-from .quota import AgyQuota, Quota
+from .quota import AgyQuota, ClaudeCliQuota, GeminiAgyQuota, Quota
+from .routing import is_audit_tier, normalize_authors, resolve_audit_policy
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
 SANDBOXES = ("read-only", "workspace-write")
@@ -57,11 +74,12 @@ PREFERENCES = {"auto_follow": True, "theme_override": "system"}
 TERMINAL = {"completed", "rejected", "failed", "cancelled"}
 ROUND_FIELDS = """dispatch_id provider status created_at approved_at started_at finished_at model resolved_model effort sandbox fast_mode work_dir
     objective human_summary source_conversation context_summary context_files prompt prompt_line_count
-    task_tier routing_reason thread_id resume_session_id gemini_model steps
+    task_tier routing_reason authored_by requires_independent_review pool_delta_incl_main_chat quota_delta thread_id resume_session_id gemini_model steps
     command_count web_search_count file_change_count tool_count usage final_reply final_reply_truncated output_file events_file exit_code reject_reason
     error_message failure_reason warnings pid duration_seconds""".split()
 CARD_FIELDS = """dispatch_id provider resume_session_id project_name work_dir objective human_summary source_conversation
-    context_summary context_files prompt prompt_line_count model resolved_model effort sandbox fast_mode task_tier routing_reason gemini_model created_at status""".split()
+    context_summary context_files prompt prompt_line_count model resolved_model effort sandbox fast_mode task_tier routing_reason
+    authored_by requires_independent_review gemini_model created_at status""".split()
 DETAIL_FIELDS = """session_key provider thread_id project_name work_dir title human_summary source_conversation
     status model resolved_model effort sandbox fast_mode""".split()
 PAYLOAD_LIMIT = 465_000
@@ -94,11 +112,21 @@ def validate_options(model, effort, sandbox, fast_mode=False, provider=PROVIDER_
     if prov == PROVIDER_CLAUDE_AGY:
         validate_claude_options(model, effort, sandbox, fast_mode)
         return
+    if prov == PROVIDER_GEMINI_AGY:
+        validate_gemini_options(model, effort, sandbox, fast_mode)
+        return
+    if prov == PROVIDER_CLAUDE_CLI:
+        validate_claude_cli_options(model, effort, sandbox, fast_mode)
+        return
     if not isinstance(model, str) or not SLUG.fullmatch(model) or model.startswith("-") or len(model) > 160:
         raise ValueError("Invalid model slug")
     if is_claude_model_slug(model):
         raise ValueError(
-            f"Claude model {model!r} requires provider='claude_agy' (cannot launch via Codex)"
+            f"Claude model {model!r} requires provider='claude_agy' or 'claude_cli' (cannot launch via Codex)"
+        )
+    if is_gemini_model_slug(model):
+        raise ValueError(
+            f"Gemini model {model!r} requires provider='gemini_agy' (cannot launch via Codex)"
         )
     if effort not in EFFORTS:
         raise ValueError(f"Unsupported effort: {effort}")
@@ -256,7 +284,7 @@ def normalize_claude_thread_usage(rounds):
     """Convert cumulative `agy --resume` raw counters into per-round deltas before normalization."""
     prev_by_thread = {}
     for r in rounds:
-        if (r.get("provider") or PROVIDER_CODEX) != PROVIDER_CLAUDE_AGY:
+        if not is_agy_provider(r.get("provider") or PROVIDER_CODEX):
             continue
         u = r.get("usage")
         if not isinstance(u, dict):
@@ -355,8 +383,8 @@ def build_usage_summary(records, quota, now, provider=PROVIDER_CODEX):
     all_time = aggregate_usage(all_rounds)
     win = None
     if isinstance(quota, dict):
-        if provider == PROVIDER_CLAUDE_AGY:
-            # Prefer weekly window when available for Claude pool estimation, else 5h.
+        if provider in (PROVIDER_CLAUDE_AGY, PROVIDER_CLAUDE_CLI, PROVIDER_GEMINI_AGY):
+            # Prefer weekly window when available for Claude/Gemini pool estimation, else 5h.
             for candidate in (quota.get("secondary"), quota.get("primary")):
                 if isinstance(candidate, dict) and candidate.get("resets_at") and not candidate.get("reset_expired"):
                     win = candidate
@@ -396,9 +424,17 @@ def build_usage_summary(records, quota, now, provider=PROVIDER_CODEX):
         if used_pct >= 0.5:
             ratio = rem_pct / used_pct
             caveat = (
-                "按本周期 Claude 派单均值粗估（Google 订阅的 Claude/GPT 池同时受其他会话与模型档位影响，仅供参考）"
-                if provider == PROVIDER_CLAUDE_AGY
-                else "按本周期 Gemini 派单均值粗估（实际受模型档位、缓存命中率及个人 Codex 用量影响，仅供参考）"
+                "按本周期官方 Claude CLI 派单均值粗估（与 Claude.ai 网页/终端共享同一订阅限额，仅供参考）"
+                if provider == PROVIDER_CLAUDE_CLI
+                else (
+                    "按本周期 Gemini 派单均值粗估（Google Gemini 池与主对话 Neon 共享同一限额，仅供参考）"
+                    if provider == PROVIDER_GEMINI_AGY
+                    else (
+                        "按本周期 Claude 派单均值粗估（Google 订阅的 Claude/GPT 池同时受其他会话与模型档位影响，仅供参考）"
+                        if provider == PROVIDER_CLAUDE_AGY
+                        else "按本周期 Gemini 派单均值粗估（实际受模型档位、缓存命中率及个人 Codex 用量影响，仅供参考）"
+                    )
+                )
             )
             estimate = dict(
                 basis_window_label=win.get("label") or "当前周期",
@@ -487,9 +523,16 @@ class Store:
         self.data_dir = Path(data_dir or self.log_dir / ".monitor-data").expanduser().absolute()
         self.quota = Quota(sessions_path, self.data_dir)
         self.claude_quota = AgyQuota(self.data_dir)
+        self.gemini_quota = GeminiAgyQuota(self.data_dir, sibling=self.claude_quota)
+        self.claude_quota.sibling = self.gemini_quota
+        self.claude_cli_quota = ClaudeCliQuota(self.data_dir)
         self.dispatches = self.log_dir / "dispatches"
         self.claude_dir = self.log_dir / "claude_agy"
         self.claude_dispatches = self.claude_dir / "dispatches"
+        self.gemini_dir = self.log_dir / "gemini_agy"
+        self.gemini_dispatches = self.gemini_dir / "dispatches"
+        self.claude_cli_dir = self.log_dir / "claude_cli"
+        self.claude_cli_dispatches = self.claude_cli_dir / "dispatches"
         self.lock = threading.Lock()
         self.index_lock = threading.RLock()
         self.event_cache, self.rollout_cache, self.model_cache = {}, {}, {}
@@ -511,7 +554,13 @@ class Store:
 
     def dispatch_dir_for(self, provider=PROVIDER_CODEX):
         prov = normalize_provider(provider)
-        return self.claude_dispatches if prov == PROVIDER_CLAUDE_AGY else self.dispatches
+        if prov == PROVIDER_CLAUDE_AGY:
+            return self.claude_dispatches
+        if prov == PROVIDER_GEMINI_AGY:
+            return self.gemini_dispatches
+        if prov == PROVIDER_CLAUDE_CLI:
+            return self.claude_cli_dispatches
+        return self.dispatches
 
     def prompt_path(self, dispatch_id, provider=PROVIDER_CODEX):
         if not ID.fullmatch(dispatch_id):
@@ -524,20 +573,30 @@ class Store:
     def record_path(self, dispatch_id, provider=None):
         if not ID.fullmatch(dispatch_id):
             raise ValueError("Invalid dispatch ID or directory")
-        if self.dispatches.is_symlink() or self.claude_dir.is_symlink() or self.claude_dispatches.is_symlink():
+        if (
+            self.dispatches.is_symlink()
+            or self.claude_dir.is_symlink()
+            or self.claude_dispatches.is_symlink()
+            or self.gemini_dir.is_symlink()
+            or self.gemini_dispatches.is_symlink()
+            or self.claude_cli_dir.is_symlink()
+            or self.claude_cli_dispatches.is_symlink()
+        ):
             raise ValueError("Invalid dispatch ID or directory")
-        codex_path = self.dispatches / (dispatch_id + ".json")
-        claude_path = self.claude_dispatches / (dispatch_id + ".json")
+        paths = {
+            PROVIDER_CODEX: self.dispatches / (dispatch_id + ".json"),
+            PROVIDER_CLAUDE_AGY: self.claude_dispatches / (dispatch_id + ".json"),
+            PROVIDER_GEMINI_AGY: self.gemini_dispatches / (dispatch_id + ".json"),
+            PROVIDER_CLAUDE_CLI: self.claude_cli_dispatches / (dispatch_id + ".json"),
+        }
         if provider is not None:
-            prov = normalize_provider(provider)
-            return claude_path if prov == PROVIDER_CLAUDE_AGY else codex_path
-        codex_exists = codex_path.exists() or codex_path.is_symlink()
-        claude_exists = claude_path.exists() or claude_path.is_symlink()
-        if codex_exists and claude_exists:
+            return paths[normalize_provider(provider)]
+        present = [p for p in paths.values() if p.exists() or p.is_symlink()]
+        if len(present) > 1:
             raise ValueError(f"Duplicate dispatch ID across providers: {dispatch_id}")
-        if claude_exists:
-            return claude_path
-        return codex_path
+        if present:
+            return present[0]
+        return paths[PROVIDER_CODEX]
 
     def _read_record_file(self, path, expected_provider):
         if path.is_symlink() or not path.is_file():
@@ -558,7 +617,14 @@ class Store:
 
     def record(self, dispatch_id):
         path = self.record_path(dispatch_id)
-        expected = PROVIDER_CLAUDE_AGY if path.parent == self.claude_dispatches else PROVIDER_CODEX
+        if path.parent == self.claude_dispatches:
+            expected = PROVIDER_CLAUDE_AGY
+        elif path.parent == self.gemini_dispatches:
+            expected = PROVIDER_GEMINI_AGY
+        elif path.parent == self.claude_cli_dispatches:
+            expected = PROVIDER_CLAUDE_CLI
+        else:
+            expected = PROVIDER_CODEX
         return self._read_record_file(path, expected)
 
     def tracked(self):
@@ -568,6 +634,8 @@ class Store:
             namespaces = (
                 (self.dispatches, PROVIDER_CODEX),
                 (self.claude_dispatches, PROVIDER_CLAUDE_AGY),
+                (self.gemini_dispatches, PROVIDER_GEMINI_AGY),
+                (self.claude_cli_dispatches, PROVIDER_CLAUDE_CLI),
             )
             for ddir, expected_prov in namespaces:
                 if ddir.is_symlink() or ddir.parent.is_symlink() or not ddir.is_dir():
@@ -596,12 +664,12 @@ class Store:
         record["provider"] = prov
         ddir = self.dispatch_dir_for(prov)
         self._ensure_safe_dir(ddir, create=True)
-        other_path = self.record_path(
-            record["dispatch_id"],
-            provider=PROVIDER_CODEX if prov == PROVIDER_CLAUDE_AGY else PROVIDER_CLAUDE_AGY,
-        )
-        if other_path.exists() or other_path.is_symlink():
-            raise ValueError(f"Duplicate dispatch ID across providers: {record['dispatch_id']}")
+        for other_prov in PROVIDERS:
+            if other_prov == prov:
+                continue
+            other_path = self.record_path(record["dispatch_id"], provider=other_prov)
+            if other_path.exists() or other_path.is_symlink():
+                raise ValueError(f"Duplicate dispatch ID across providers: {record['dispatch_id']}")
         record["updated_at"] = iso()
         atomic_write(self.record_path(record["dispatch_id"], provider=prov), json.dumps(record, ensure_ascii=False))
 
@@ -626,7 +694,7 @@ class Store:
                 continue
             if r.get("thread_id") != thread_id:
                 continue
-            if prov == PROVIDER_CLAUDE_AGY:
+            if prov in (PROVIDER_CLAUDE_AGY, PROVIDER_GEMINI_AGY, PROVIDER_CLAUDE_CLI):
                 raw_dir = r.get("origin_work_dir")
                 if not isinstance(raw_dir, str) or not raw_dir.strip():
                     continue
@@ -667,6 +735,16 @@ class Store:
                 return r["dispatch_id"]
         return None
 
+    def active_gemini_dispatches(self, exclude_dispatch_id=None):
+        """Return currently running `gemini_agy` dispatch records (used to cap concurrency at 1)."""
+        return [
+            r
+            for r in self.tracked()
+            if r.get("provider") == PROVIDER_GEMINI_AGY
+            and r.get("status") == "running"
+            and r.get("dispatch_id") != exclude_dispatch_id
+        ]
+
     def propose(
         self,
         objective,
@@ -685,12 +763,23 @@ class Store:
         provider=PROVIDER_CODEX,
         task_tier=None,
         routing_reason="",
+        authored_by=None,
+        requires_independent_review=None,
     ):
         prov = normalize_provider(provider)
         resolved_model = None
         if prov == PROVIDER_CLAUDE_AGY:
             model, effort, resolved_model = validate_claude_options(model, effort, sandbox, fast_mode)
             validate_claude_prompt(prompt)
+        elif prov == PROVIDER_GEMINI_AGY:
+            model, effort, resolved_model = validate_gemini_options(model, effort, sandbox, fast_mode)
+            validate_claude_prompt(prompt)
+        elif prov == PROVIDER_CLAUDE_CLI:
+            model, resolved_model, effort, sandbox = validate_claude_cli_options(model, effort, sandbox, fast_mode)
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise ValueError("Prompt cannot be empty")
+            if len(prompt.encode("utf-8")) > CLAUDE_CLI_MAX_PROMPT_BYTES:
+                raise ValueError("Prompt exceeds 500 KiB limit for claude_cli")
         else:
             validate_options(model, effort, sandbox, fast_mode, provider=prov)
             if not prompt.strip():
@@ -706,6 +795,14 @@ class Store:
                     raise ValueError(
                         "Can only resume a Claude conversation observed in monitor-owned Claude dispatches"
                     )
+                if prov == PROVIDER_GEMINI_AGY:
+                    raise ValueError(
+                        "Can only resume a Gemini conversation observed in monitor-owned Gemini dispatches"
+                    )
+                if prov == PROVIDER_CLAUDE_CLI:
+                    raise ValueError(
+                        "Can only resume a Claude CLI session observed in monitor-owned Claude CLI dispatches"
+                    )
                 raise ValueError("Can only resume a thread observed in Gemini bridge logs")
             orig_dirs = self.verified_thread_work_dirs(resume_session_id, idx, provider=prov)
             if not orig_dirs:
@@ -719,9 +816,9 @@ class Store:
                     f"({', '.join(orig_dirs)}). Start a new thread (omit resume_session_id)."
                 )
             if orig_dirs[0] != work_dir:
-                if prov == PROVIDER_CLAUDE_AGY:
+                if prov in (PROVIDER_CLAUDE_AGY, PROVIDER_GEMINI_AGY, PROVIDER_CLAUDE_CLI):
                     raise ValueError(
-                        f"Cannot resume Claude conversation {resume_session_id} in a different work_dir ({work_dir}); "
+                        f"Cannot resume conversation {resume_session_id} in a different work_dir ({work_dir}); "
                         f"original conversation work_dir is {orig_dirs[0]}. Please start a new thread "
                         "(omit resume_session_id) or use the original work_dir."
                     )
@@ -731,6 +828,18 @@ class Store:
                     "original workspace sandbox, start a new thread (omit resume_session_id) "
                     "or use the original work_dir."
                 )
+        _, resolved_authors, resolved_req_indep, _ = resolve_audit_policy(task_tier, authored_by)
+        authors = list(resolved_authors)
+        req_indep = (
+            bool(requires_independent_review)
+            if requires_independent_review is not None
+            else resolved_req_indep
+        )
+        if req_indep and authors and provider_family(prov) in authors:
+            raise ValueError(
+                f"跨家族防自审拦截：该审查派单原作者包含 {', '.join(authors)}，"
+                f"不能派给同家族引擎 {prov}（{provider_family(prov)}）。"
+            )
         dispatch_id = uuid.uuid4().hex
         rec = dict(
             dispatch_id=dispatch_id,
@@ -747,6 +856,8 @@ class Store:
             fast_mode=bool(fast_mode) if prov == PROVIDER_CODEX else False,
             task_tier=task_tier,
             routing_reason=clip(routing_reason, 512) if routing_reason else "",
+            authored_by=authors,
+            requires_independent_review=req_indep,
             context_summary=context_summary,
             context_files=context_files or [],
             resume_session_id=resume_session_id,
@@ -806,6 +917,16 @@ class Store:
             paths.extend(self.claude_dir.glob("*.md"))
             if not self.claude_dispatches.is_symlink() and self.claude_dispatches.is_dir():
                 paths.extend(self.claude_dispatches.glob("*.json"))
+        if not self.gemini_dir.is_symlink() and self.gemini_dir.is_dir():
+            paths.extend(self.gemini_dir.glob("*.events.jsonl"))
+            paths.extend(self.gemini_dir.glob("*.md"))
+            if not self.gemini_dispatches.is_symlink() and self.gemini_dispatches.is_dir():
+                paths.extend(self.gemini_dispatches.glob("*.json"))
+        if not self.claude_cli_dir.is_symlink() and self.claude_cli_dir.is_dir():
+            paths.extend(self.claude_cli_dir.glob("*.events.jsonl"))
+            paths.extend(self.claude_cli_dir.glob("*.md"))
+            if not self.claude_cli_dispatches.is_symlink() and self.claude_cli_dispatches.is_dir():
+                paths.extend(self.claude_cli_dispatches.glob("*.json"))
         files = {}
         for path in sorted(set(paths)):
             if path.is_symlink() or not path.is_file():
@@ -881,6 +1002,36 @@ class Store:
             if isinstance(did, str) and did and f"-{did[:12]}{suffix}" not in p.name:
                 return None
             return p
+        if prov == PROVIDER_GEMINI_AGY:
+            if not p.is_absolute():
+                p = self.gemini_dir / p
+            if (
+                p.parent != self.gemini_dir
+                or not p.name.startswith("gemini-reply-")
+                or not p.name.endswith(suffix)
+                or p.is_symlink()
+                or self.gemini_dir.is_symlink()
+            ):
+                return None
+            did = rec.get("dispatch_id")
+            if isinstance(did, str) and did and f"-{did[:12]}{suffix}" not in p.name:
+                return None
+            return p
+        if prov == PROVIDER_CLAUDE_CLI:
+            if not p.is_absolute():
+                p = self.claude_cli_dir / p
+            if (
+                p.parent != self.claude_cli_dir
+                or not p.name.startswith("claude-cli-reply-")
+                or not p.name.endswith(suffix)
+                or p.is_symlink()
+                or self.claude_cli_dir.is_symlink()
+            ):
+                return None
+            did = rec.get("dispatch_id")
+            if isinstance(did, str) and did and f"-{did[:12]}{suffix}" not in p.name:
+                return None
+            return p
         if not p.is_absolute():
             p = self.log_dir / p
         if (
@@ -894,7 +1045,12 @@ class Store:
 
     def events(self, path, provider=PROVIDER_CODEX):
         prov = normalize_provider(provider)
-        parser = parse_claude_events if prov == PROVIDER_CLAUDE_AGY else parse_events
+        if is_agy_provider(prov):
+            parser = parse_claude_events
+        elif prov == PROVIDER_CLAUDE_CLI:
+            parser = parse_claude_cli_events
+        else:
+            parser = parse_events
         if path and path.is_file() and not path.is_symlink():
             key = (prov, path)
             st = path.stat()
@@ -971,10 +1127,13 @@ class Store:
         return {
             PROVIDER_CODEX: self.models(),
             PROVIDER_CLAUDE_AGY: claude_models_catalog(),
+            PROVIDER_GEMINI_AGY: gemini_models_catalog(),
+            PROVIDER_CLAUDE_CLI: claude_cli_models_catalog(),
         }
 
     def providers_info(self):
-        claude_ready = agy_available()
+        agy_ready = agy_available()
+        claude_cli_ready = claude_cli_available()
         return [
             dict(
                 id=PROVIDER_CODEX,
@@ -988,10 +1147,28 @@ class Store:
                 id=PROVIDER_CLAUDE_AGY,
                 label="Claude (Antigravity)",
                 subscription_label="Google 订阅",
-                available=claude_ready,
-                unavailable_reason=None if claude_ready else "未检测到本机 agy CLI",
+                available=agy_ready,
+                unavailable_reason=None if agy_ready else "未检测到本机 agy CLI",
                 supports_fast_mode=False,
                 efforts=list(CLAUDE_EFFORTS),
+            ),
+            dict(
+                id=PROVIDER_GEMINI_AGY,
+                label="Gemini (Antigravity)",
+                subscription_label="Google 订阅",
+                available=agy_ready,
+                unavailable_reason=None if agy_ready else "未检测到本机 agy CLI",
+                supports_fast_mode=False,
+                efforts=list(GEMINI_ALL_EFFORTS),
+            ),
+            dict(
+                id=PROVIDER_CLAUDE_CLI,
+                label="Claude Code (官方 CLI)",
+                subscription_label="Claude 订阅",
+                available=claude_cli_ready,
+                unavailable_reason=None if claude_cli_ready else "未检测到本机 claude CLI",
+                supports_fast_mode=False,
+                efforts=list(CLAUDE_CLI_EFFORTS),
             ),
         ]
 
@@ -1037,6 +1214,12 @@ class Store:
         out_reply, out_trunc = read_preview_with_flag(out, REPLY_LIMIT)
         if out_reply:
             final_reply, final_trunc = out_reply, out_trunc
+        elif prov in (PROVIDER_CLAUDE_AGY, PROVIDER_GEMINI_AGY, PROVIDER_CLAUDE_CLI):
+            if rec.get("status") == "completed":
+                final_reply = parsed["last_message"] or ""
+                final_trunc = bool(parsed.get("last_message_truncated"))
+            else:
+                final_reply, final_trunc = "", False
         else:
             final_reply = parsed["last_message"] or ""
             final_trunc = bool(parsed.get("last_message_truncated"))
@@ -1044,8 +1227,8 @@ class Store:
         safe_lines = raw_lines if type(raw_lines) is int and raw_lines >= 0 else len(prompt.splitlines())
         merged_warnings = list(dict.fromkeys([*(rec.get("warnings") or []), *(parsed.get("warnings") or [])]))[:12]
 
-        # Populate verified origin_work_dir for fresh Claude rounds when init.cwd matches approved work_dir.
-        if prov == PROVIDER_CLAUDE_AGY and not rec.get("resume_session_id") and not row.get("origin_work_dir"):
+        # Populate verified origin_work_dir for fresh Claude/Gemini rounds when init.cwd matches approved work_dir.
+        if prov in (PROVIDER_CLAUDE_AGY, PROVIDER_GEMINI_AGY, PROVIDER_CLAUDE_CLI) and not rec.get("resume_session_id") and not row.get("origin_work_dir"):
             init_cwd = parsed.get("init_cwd")
             if init_cwd and normalize_dir(init_cwd) == normalize_dir(rec.get("work_dir")):
                 row["origin_work_dir"] = normalize_dir(rec.get("work_dir"))
@@ -1164,7 +1347,12 @@ class Store:
             rows = self._rows(inventory)
             self.annotate(rows, inventory)
             sessions, aliases, threads, records = {}, {}, set(), {}
-            threads_by_provider = {PROVIDER_CODEX: set(), PROVIDER_CLAUDE_AGY: set()}
+            threads_by_provider = {
+                PROVIDER_CODEX: set(),
+                PROVIDER_CLAUDE_AGY: set(),
+                PROVIDER_GEMINI_AGY: set(),
+                PROVIDER_CLAUDE_CLI: set(),
+            }
             for rounds in grouped(rows):
                 normalize_thread_usage(rounds)
                 normalize_claude_thread_usage(rounds)
@@ -1242,8 +1430,8 @@ class Store:
             return self._index
 
     def _event_header(self, path, provider=PROVIDER_CODEX):
-        head_limit = 32768 if provider == PROVIDER_CLAUDE_AGY else 4096
-        tail_limit = 32768 if provider == PROVIDER_CLAUDE_AGY else 8192
+        head_limit = 32768 if provider in (PROVIDER_CLAUDE_AGY, PROVIDER_GEMINI_AGY, PROVIDER_CLAUDE_CLI) else 4096
+        tail_limit = 32768 if provider in (PROVIDER_CLAUDE_AGY, PROVIDER_GEMINI_AGY, PROVIDER_CLAUDE_CLI) else 8192
         with path.open("rb") as f:
             first = f.readline(head_limit)
             size = f.seek(0, os.SEEK_END)
@@ -1253,8 +1441,10 @@ class Store:
         try:
             row = json.loads(first)
             if isinstance(row, dict):
-                if provider == PROVIDER_CLAUDE_AGY and row.get("event") == "init":
+                if is_agy_provider(provider) and row.get("event") == "init":
                     cand = row.get("conversation_id")
+                elif provider == PROVIDER_CLAUDE_CLI and row.get("type") == "system" and row.get("subtype") == "init":
+                    cand = row.get("session_id")
                 elif row.get("type") == "thread.started":
                     cand = row.get("thread_id")
                 else:
@@ -1273,13 +1463,23 @@ class Store:
             except ValueError:
                 continue
             if isinstance(end, dict):
-                if provider == PROVIDER_CLAUDE_AGY and end.get("event") == "result":
+                if is_agy_provider(provider) and end.get("event") == "result":
                     res = end.get("result")
                     if isinstance(res, dict):
                         st = str(res.get("status") or "").upper()
                         resp = res.get("response")
                         outcome = "completed" if st == "SUCCESS" and isinstance(resp, str) and resp.strip() else "failed"
                         break
+                elif provider == PROVIDER_CLAUDE_CLI and end.get("type") == "result":
+                    is_err = bool(end.get("is_error"))
+                    subtype = str(end.get("subtype") or "")
+                    resp = end.get("result")
+                    outcome = (
+                        "completed"
+                        if (not is_err and (not subtype or subtype == "success") and isinstance(resp, str) and resp.strip())
+                        else "failed"
+                    )
+                    break
                 elif provider == PROVIDER_CODEX:
                     outcome = {"turn.completed": "completed", "turn.failed": "failed", "error": "failed"}.get(
                         end.get("type")
@@ -1399,21 +1599,31 @@ class Store:
             all_proj_rounds = project_all_rounds.get(wd, [])
             codex_proj_rounds = [r for r in all_proj_rounds if (r.get("provider") or PROVIDER_CODEX) == PROVIDER_CODEX]
             claude_proj_rounds = [r for r in all_proj_rounds if r.get("provider") == PROVIDER_CLAUDE_AGY]
+            gemini_proj_rounds = [r for r in all_proj_rounds if r.get("provider") == PROVIDER_GEMINI_AGY]
+            claude_cli_proj_rounds = [r for r in all_proj_rounds if r.get("provider") == PROVIDER_CLAUDE_CLI]
             g["usage"] = aggregate_usage(codex_proj_rounds)
             g["usage_by_provider"] = {
                 PROVIDER_CODEX: aggregate_usage(codex_proj_rounds),
                 PROVIDER_CLAUDE_AGY: aggregate_usage(claude_proj_rounds),
+                PROVIDER_GEMINI_AGY: aggregate_usage(gemini_proj_rounds),
+                PROVIDER_CLAUDE_CLI: aggregate_usage(claude_cli_proj_rounds),
             }
             project_list.append(g)
 
         codex_quota = self.quota.read_cached_or_rollout()
         claude_quota = self.claude_quota.read_cached()
+        gemini_quota = self.gemini_quota.read_cached()
+        claude_cli_quota = self.claude_cli_quota.read_cached()
         quota_by_provider = {
             PROVIDER_CODEX: codex_quota,
             PROVIDER_CLAUDE_AGY: claude_quota,
+            PROVIDER_GEMINI_AGY: gemini_quota,
+            PROVIDER_CLAUDE_CLI: claude_cli_quota,
         }
         codex_summary = build_usage_summary(idx["records"], codex_quota, now, provider=PROVIDER_CODEX)
         claude_summary = build_usage_summary(idx["records"], claude_quota, now, provider=PROVIDER_CLAUDE_AGY)
+        gemini_summary = build_usage_summary(idx["records"], gemini_quota, now, provider=PROVIDER_GEMINI_AGY)
+        claude_cli_summary = build_usage_summary(idx["records"], claude_cli_quota, now, provider=PROVIDER_CLAUDE_CLI)
         return dict(
             state,
             projects=project_list,
@@ -1427,6 +1637,8 @@ class Store:
             usage_summary_by_provider={
                 PROVIDER_CODEX: codex_summary,
                 PROVIDER_CLAUDE_AGY: claude_summary,
+                PROVIDER_GEMINI_AGY: gemini_summary,
+                PROVIDER_CLAUDE_CLI: claude_cli_summary,
             },
         )
 

@@ -1,4 +1,4 @@
-"""Translate Codex JSONL and Agy stream-json into the monitor's execution-step contract."""
+"""Translate Codex JSONL, Agy stream-json, and Claude Code stream-json into the monitor's execution-step contract."""
 
 from __future__ import annotations
 
@@ -8,10 +8,17 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
-from .claude_agy import PROVIDER_CLAUDE_AGY, PROVIDER_CODEX
+from .claude_agy import (
+    AGY_FORBIDDEN_TOOLS,
+    PROVIDER_CLAUDE_AGY,
+    PROVIDER_CLAUDE_CLI,
+    PROVIDER_CODEX,
+    PROVIDER_GEMINI_AGY,
+)
 
 THREAD = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 ISO_FRAC = re.compile(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})\.(\d+)(.*)$")
+BASH_EXIT_CODE_RE = re.compile(r"(?m)^Exit code (\d+)\b")
 OUTPUT_LIMIT = 12 * 1024
 REPLY_LIMIT = 40 * 1024
 MAX_EVENT_LINE_BYTES = 4 * 1024 * 1024
@@ -89,7 +96,14 @@ def bounded_objects(path, max_line_bytes=MAX_EVENT_LINE_BYTES, max_result_bytes=
             if not line:
                 break
             if len(line) > max_line_bytes and not line.endswith(b"\n"):
-                is_result = b'"event":"result"' in line[:128] or b'"event": "result"' in line[:128]
+                is_result = (
+                    b'"event":"result"' in line[:128]
+                    or b'"event": "result"' in line[:128]
+                    or b'"type":"result"' in line
+                    or b'"type": "result"' in line
+                    or b'"duration_api_ms"' in line[:512]
+                    or b'"total_cost_usd"' in line[:512]
+                )
                 if is_result and max_result_bytes > max_line_bytes:
                     rest = source.readline(max_result_bytes - len(line) + 1)
                     line = line + rest
@@ -102,10 +116,11 @@ def bounded_objects(path, max_line_bytes=MAX_EVENT_LINE_BYTES, max_result_bytes=
                             yield value, False
                         continue
                 # Drain the remainder of the oversized line without buffering it.
-                while True:
-                    chunk = source.readline(65536)
-                    if not chunk or chunk.endswith(b"\n"):
-                        break
+                if not line.endswith(b"\n"):
+                    while True:
+                        chunk = source.readline(65536)
+                        if not chunk or chunk.endswith(b"\n"):
+                            break
                 yield None, True
                 continue
             if len(line) > max_line_bytes:
@@ -339,6 +354,7 @@ def parse_claude_events(path: Path | None, *, include_full_response=False):
     result_duration = None
     raw_usage = None
     denied_actions = []
+    forbidden_tools = []
     warnings = []
     oversized_event = False
     last_agent_step_id = None
@@ -398,11 +414,37 @@ def parse_claude_events(path: Path | None, *, include_full_response=False):
                     last_agent_step_id = ident
                 continue
 
+            if step_type == "subagent":
+                tname = clip(str(su.get("tool_name") or "invoke_subagent"), 120)
+                if tname not in forbidden_tools and len(forbidden_tools) < 12:
+                    forbidden_tools.append(tname)
+                put_step(
+                    ident,
+                    dict(
+                        id=ident,
+                        kind="error",
+                        message=f"违规调用受禁工具：{tname}（已触发监控端熔断）",
+                    ),
+                )
+                continue
+
             if step_type == "tool":
                 tool_name = clip(str(su.get("tool_name") or ""), 120)
                 info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
                 if not tool_name and isinstance(info.get("name"), str):
                     tool_name = clip(info["name"], 120)
+                if tool_name in AGY_FORBIDDEN_TOOLS:
+                    if tool_name not in forbidden_tools and len(forbidden_tools) < 12:
+                        forbidden_tools.append(tool_name)
+                    put_step(
+                        ident,
+                        dict(
+                            id=ident,
+                            kind="error",
+                            message=f"违规调用受禁工具：{tool_name}（已触发监控端熔断）",
+                        ),
+                    )
+                    continue
                 params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
                 output = info.get("output") if isinstance(info.get("output"), str) else ""
                 err_obj = info.get("error")
@@ -557,7 +599,13 @@ def parse_claude_events(path: Path | None, *, include_full_response=False):
     failure_reason = None
     error_message = result_error
 
-    if result_count > 1:
+    if forbidden_tools:
+        outcome = "failed"
+        failure_reason = "forbidden_tool"
+        error_message = (
+            "Claude (agy) 违规调用受禁工具并已终止（" + ", ".join(forbidden_tools) + "）"
+        )
+    elif result_count > 1:
         outcome = "failed"
         failure_reason = "multiple_results"
         error_message = error_message or "Agy emitted multiple terminal result envelopes"
@@ -612,6 +660,7 @@ def parse_claude_events(path: Path | None, *, include_full_response=False):
         num_turns=result_num_turns,
         provider_duration_seconds=result_duration,
         denied_actions=denied_actions,
+        forbidden_tools=forbidden_tools,
         warnings=warnings[:12],
         oversized_event=oversized_event,
         usage=usage,
@@ -636,10 +685,21 @@ def classify_claude_terminal(
     expected_model=None,
     expected_thread_id=None,
     stderr_text="",
+    provider_label="Claude (agy)",
 ):
     """Single shared terminal classifier for both live watcher and restart recovery."""
     warnings = list(parsed.get("warnings") or [])
     full_response = parsed.get("full_response") or ""
+
+    if parsed.get("forbidden_tools"):
+        tools_label = ", ".join(str(t) for t in parsed["forbidden_tools"][:5])
+        return (
+            "failed",
+            "forbidden_tool",
+            parsed.get("error_message") or f"{provider_label} invoked forbidden tool(s): {tools_label}",
+            warnings,
+            "",
+        )
 
     if parsed.get("oversized_event") and parsed.get("result_count", 0) != 1:
         return (
@@ -692,7 +752,7 @@ def classify_claude_terminal(
         msg = (
             stderr_text.strip()
             or parsed.get("error_message")
-            or f"Claude (agy) exited with code {exit_code}"
+            or f"{provider_label} exited with code {exit_code}"
         )
         return ("failed", parsed.get("failure_reason") or "nonzero_exit", msg, warnings, full_response)
 
@@ -701,7 +761,7 @@ def classify_claude_terminal(
             "Process exited without a recorded Agy result event after restart."
             + (f" {stderr_text.strip()}" if stderr_text.strip() else "")
             if exit_code is None
-            else (stderr_text.strip() or "Claude (agy) exited without emitting a terminal result")
+            else (stderr_text.strip() or f"{provider_label} exited without emitting a terminal result")
         )
         return ("failed", "missing_result", msg, warnings, full_response)
 
@@ -709,11 +769,530 @@ def classify_claude_terminal(
         return ("completed", None, None, warnings, full_response)
 
     reason = parsed.get("failure_reason") or "agy_error"
-    msg = parsed.get("error_message") or stderr_text.strip() or "Claude (agy) did not complete cleanly"
+    msg = parsed.get("error_message") or stderr_text.strip() or f"{provider_label} did not complete cleanly"
     return ("failed", reason, msg, warnings, full_response)
 
 
+CLAUDE_CLI_WRITE_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+
+
+def _summarize_claude_cli_tool(tool_name, inp):
+    if not isinstance(inp, dict):
+        return tool_name or "tool"
+    for key in ("file_path", "path", "pattern", "query"):
+        val = inp.get(key)
+        if isinstance(val, str) and val.strip():
+            return f"{tool_name}: {val.strip()[:140]}"
+    return tool_name or "tool"
+
+
+def _extract_claude_cli_tool_result_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                txt = item.get("text")
+                if isinstance(txt, str) and txt:
+                    parts.append(txt)
+        return "\n".join(parts)
+    return ""
+
+
+def _normalize_claude_cli_usage(raw):
+    if not isinstance(raw, dict):
+        return None
+
+    def _int(key):
+        val = raw.get(key)
+        return int(val) if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0 else 0
+
+    base_in = _int("input_tokens")
+    cache_create = _int("cache_creation_input_tokens")
+    cache_read = _int("cache_read_input_tokens")
+    uncached_in = base_in + cache_create
+    total_in = uncached_in + cache_read
+    out_tok = _int("output_tokens")
+    details = raw.get("output_tokens_details")
+    thinking = 0
+    if isinstance(details, dict):
+        tv = details.get("thinking_tokens")
+        if isinstance(tv, (int, float)) and not isinstance(tv, bool) and tv >= 0:
+            thinking = int(tv)
+    total_tok = total_in + out_tok
+    if total_tok <= 0:
+        return None
+    hit = round((cache_read / total_in) * 100, 1) if total_in > 0 else 0.0
+    return {
+        "input_tokens": total_in,
+        "uncached_input_tokens": uncached_in,
+        "cached_input_tokens": cache_read,
+        "output_tokens": out_tok,
+        "reasoning_output_tokens": thinking,
+        "total_tokens": total_tok,
+        "cache_hit_rate": hit,
+    }
+
+
+def _claude_cli_model_matches(observed, expected):
+    if not expected:
+        return True
+    if not isinstance(observed, str) or not observed.strip():
+        return False
+    obs = observed.strip().lower()
+    exp = expected.strip().lower()
+    return obs == exp or obs.startswith(exp + "-") or obs.startswith(exp + "[")
+
+
+def _clip_with_flag(value, limit):
+    if not isinstance(value, str):
+        return "", False
+    raw = value.encode("utf-8", "replace")
+    if len(raw) <= limit:
+        return value, False
+    return clip(value, limit), True
+
+
+def parse_claude_cli_events(path: Path | None, *, include_full_response=False):
+    """Parse official Claude Code CLI (`claude -p --output-format stream-json --verbose`) events."""
+    base = parse_events(None)
+    base["tool_count"] = 0
+    base["denied_actions"] = []
+    base["warnings"] = []
+    base["init_model"] = None
+    base["init_cwd"] = None
+    base["init_permission_mode"] = None
+    base["result_count"] = 0
+    base["result_status"] = None
+    base["result_num_turns"] = None
+    base["result_conversation_id"] = None
+    base["failure_reason"] = None
+    base["oversized_lines"] = 0
+    base["raw_usage"] = None
+    base["full_response"] = ""
+    base["rate_limit_snapshot"] = None
+    base["rate_limit_snapshots"] = []
+    base["total_cost_usd"] = None
+    if not path or not path.is_file():
+        return base
+
+    init_tid = None
+    result_tid = None
+    thread_id = None
+    outcome = None
+    error_message = None
+    failure_reason = None
+    reply_full = ""
+    usage = None
+    raw_usage = None
+    duration_seconds = None
+    steps: list[dict] = []
+    tool_steps: dict[str, dict] = {}
+    seen_tool_ids: set[str] = set()
+    pending_file_writes: dict[str, tuple[str, str]] = {}
+    tool_count = 0
+    command_count = 0
+    file_count = 0
+    steps_truncated = False
+    bg_bash_warned = False
+    seen_files: set[str] = set()
+    denied_actions: list[dict] = []
+    warnings: list[str] = []
+    oversized_lines = 0
+    init_model = None
+    init_cwd = None
+    init_permission_mode = None
+    result_count = 0
+    result_status = None
+    result_num_turns = None
+    rate_limit_snapshot = None
+    rate_limit_snapshots: list[dict] = []
+    total_cost_usd = None
+
+    for row, oversized in bounded_objects(path):
+        if oversized:
+            oversized_lines += 1
+            continue
+        if not row:
+            continue
+
+        ev_type = row.get("type")
+        sid = row.get("session_id")
+        if isinstance(sid, str) and THREAD.fullmatch(sid) and not thread_id:
+            thread_id = sid
+
+        if ev_type == "system" and row.get("subtype") == "init":
+            if isinstance(sid, str) and THREAD.fullmatch(sid):
+                init_tid = sid
+                thread_id = sid
+            if isinstance(row.get("model"), str):
+                init_model = row["model"]
+            if isinstance(row.get("cwd"), str):
+                init_cwd = row["cwd"]
+            if isinstance(row.get("permissionMode"), str):
+                init_permission_mode = row["permissionMode"]
+            continue
+
+        if ev_type == "rate_limit_event":
+            info = row.get("rate_limit_info")
+            if isinstance(info, dict):
+                snap_entry = {
+                    "rate_limit_info": info,
+                    "written_at": row.get("written_at") if isinstance(row.get("written_at"), str) else None,
+                }
+                rate_limit_snapshot = snap_entry
+                if len(rate_limit_snapshots) < 32:
+                    rate_limit_snapshots.append(snap_entry)
+            continue
+
+        if ev_type == "assistant":
+            msg = row.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype == "text":
+                        txt = block.get("text")
+                        if isinstance(txt, str) and txt.strip():
+                            if len(steps) < MAX_STEPS:
+                                preview, _ = _clip_with_flag(txt.strip(), 1200)
+                                steps.append({"kind": "commentary", "text": preview, "_full_hash": hash(txt.strip())})
+                            else:
+                                steps_truncated = True
+                    elif btype == "tool_use":
+                        tool_name = str(block.get("name") or "tool")
+                        raw_tid = block.get("id")
+                        tool_id = str(raw_tid) if isinstance(raw_tid, str) and raw_tid else f"tool-{tool_count + command_count + 1}"
+                        if tool_id in seen_tool_ids:
+                            continue
+                        seen_tool_ids.add(tool_id)
+                        inp = block.get("input") if isinstance(block.get("input"), dict) else {}
+                        if tool_name == "Bash":
+                            command_count += 1
+                            raw_cmd = inp.get("command")
+                            raw_desc = inp.get("description")
+                            cmd_text = (
+                                raw_cmd
+                                if isinstance(raw_cmd, str) and raw_cmd.strip()
+                                else (
+                                    raw_desc.strip()
+                                    if isinstance(raw_desc, str) and raw_desc.strip()
+                                    else "(unknown command)"
+                                )
+                            )
+                            if inp.get("run_in_background") is True and not bg_bash_warned:
+                                bg_bash_warned = True
+                                warnings.append("检测到 Bash 使用 run_in_background（后台子进程结果可能未完整捕获）")
+                            step_obj = {
+                                "kind": "command",
+                                "id": tool_id,
+                                "command": clip(cmd_text, 4096),
+                                "output": "",
+                                "output_truncated": False,
+                                "exit_code": None,
+                                "status": "in_progress",
+                                "duration_ms": None,
+                            }
+                        else:
+                            summary = _summarize_claude_cli_tool(tool_name, inp)
+                            tool_count += 1
+                            step_obj = {
+                                "kind": "tool",
+                                "id": tool_id,
+                                "tool_name": tool_name,
+                                "summary": summary,
+                                "status": "in_progress",
+                                "duration_ms": None,
+                                "output": "",
+                                "output_truncated": False,
+                                "error": None,
+                            }
+                        if len(steps) < MAX_STEPS:
+                            steps.append(step_obj)
+                            tool_steps[tool_id] = step_obj
+                        else:
+                            steps_truncated = True
+                        if tool_name in CLAUDE_CLI_WRITE_TOOLS:
+                            fp = inp.get("file_path") or inp.get("path")
+                            if isinstance(fp, str) and fp.strip():
+                                pending_file_writes[tool_id] = (fp.strip(), "add" if tool_name == "Write" else "update")
+            continue
+
+        if ev_type == "user":
+            msg = row.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, dict) or block.get("type") != "tool_result":
+                        continue
+                    tid = str(block.get("tool_use_id") or "")
+                    step_obj = tool_steps.get(tid)
+                    is_err = bool(block.get("is_error"))
+                    raw_out = _extract_claude_cli_tool_result_text(block.get("content"))
+                    out_preview, out_trunc = _clip_with_flag(raw_out, OUTPUT_LIMIT)
+                    if step_obj is not None:
+                        step_obj["status"] = "failed" if is_err else "completed"
+                        if step_obj.get("kind") == "command":
+                            if is_err:
+                                m_code = BASH_EXIT_CODE_RE.search(raw_out)
+                                step_obj["exit_code"] = int(m_code.group(1)) if m_code else None
+                            else:
+                                step_obj["exit_code"] = 0
+                            step_obj["output"] = out_preview or ("command blocked or failed" if is_err else "")
+                            step_obj["output_truncated"] = out_trunc
+                        elif is_err:
+                            step_obj["error"] = out_preview or "tool error"
+                        else:
+                            step_obj["output"] = out_preview
+                            step_obj["output_truncated"] = out_trunc
+                    if not is_err and tid in pending_file_writes:
+                        clean_fp, ch_type = pending_file_writes.pop(tid)
+                        if clean_fp not in seen_files:
+                            seen_files.add(clean_fp)
+                            file_count += 1
+                            if len(steps) < MAX_STEPS:
+                                steps.append({"kind": "file_change", "path": clean_fp, "change_type": ch_type})
+                    elif is_err:
+                        pending_file_writes.pop(tid, None)
+            continue
+
+        if ev_type == "result":
+            result_count += 1
+            if isinstance(sid, str) and THREAD.fullmatch(sid):
+                result_tid = sid
+                if not thread_id:
+                    thread_id = sid
+            is_err = bool(row.get("is_error"))
+            subtype = row.get("subtype") if isinstance(row.get("subtype"), str) else ""
+            result_status = "ERROR" if (is_err or (subtype and subtype != "success")) else "SUCCESS"
+            nt = row.get("num_turns")
+            if isinstance(nt, int):
+                result_num_turns = nt
+            dur_ms = row.get("duration_ms")
+            if isinstance(dur_ms, (int, float)) and not isinstance(dur_ms, bool) and dur_ms >= 0:
+                duration_seconds = round(float(dur_ms) / 1000.0, 2)
+            cost = row.get("total_cost_usd")
+            if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
+                total_cost_usd = round(float(cost), 6)
+
+            denials = row.get("permission_denials")
+            if isinstance(denials, list):
+                for item in denials[:20]:
+                    if isinstance(item, dict):
+                        name = str(item.get("tool_name") or item.get("action") or "blocked").strip()[:80]
+                        denied_actions.append({"tool_name": name})
+                    elif isinstance(item, str) and item.strip():
+                        denied_actions.append({"tool_name": item.strip()[:80]})
+
+            u = row.get("usage")
+            if isinstance(u, dict):
+                raw_usage = dict(u)
+            norm_u = _normalize_claude_cli_usage(u)
+            if norm_u:
+                usage = norm_u
+
+            res_text = row.get("result")
+            if isinstance(res_text, str) and res_text:
+                reply_full = res_text
+
+            errs = row.get("errors")
+            err_str = ""
+            if isinstance(errs, list) and errs:
+                err_str = "; ".join(str(e) for e in errs if e)
+            elif is_err and isinstance(res_text, str) and res_text.strip():
+                err_str = res_text.strip()
+
+            if result_status == "SUCCESS":
+                if not reply_full.strip():
+                    outcome = "failed"
+                    if denied_actions:
+                        failure_reason = "permission_denied_empty_response"
+                        actions = ", ".join(str(a.get("tool_name") or "blocked") for a in denied_actions[:5])
+                        error_message = f"Claude CLI refused action ({actions}) and returned no reply"
+                    else:
+                        failure_reason = "empty_response"
+                        error_message = "Claude CLI returned an empty response"
+                else:
+                    outcome = "completed"
+                    if denied_actions:
+                        actions = ", ".join(str(a.get("tool_name") or "blocked") for a in denied_actions[:5])
+                        warnings.append(f"执行期间有受限动作被拦截：{actions}")
+            else:
+                outcome = "failed"
+                failure_reason = subtype or "claude_cli_error"
+                error_message = clip(err_str or f"Claude CLI failed ({failure_reason})", 4096)
+                if len(steps) < MAX_STEPS:
+                    steps.append({"kind": "error", "message": error_message})
+
+    if init_tid and result_tid and init_tid != result_tid:
+        outcome = "failed"
+        failure_reason = "thread_identity_mismatch"
+        error_message = f"Claude CLI init session_id ({init_tid}) != result session_id ({result_tid})"
+    if oversized_lines:
+        warnings.append(f"跳过 {oversized_lines} 行超长原始事件日志（超过 4 MiB 单行上限）")
+    if steps_truncated:
+        warnings.append(f"执行步骤超过 {MAX_STEPS} 条上限，已截断后续步骤显示")
+
+    # Never leave dangling `in_progress` steps once a terminal result has been recorded.
+    if result_count > 0:
+        for st in steps:
+            if st.get("status") == "in_progress":
+                st["status"] = "failed"
+                if st.get("kind") == "command":
+                    st["exit_code"] = None
+
+    # Deduplicate trailing commentary step if it duplicates the final reply text.
+    if outcome == "completed" and reply_full.strip() and steps:
+        last_step = steps[-1]
+        if last_step.get("kind") == "commentary" and last_step.get("_full_hash") == hash(reply_full.strip()):
+            steps.pop()
+    for st in steps:
+        st.pop("_full_hash", None)
+
+    is_ok = outcome == "completed"
+    reply_preview, reply_trunc = _clip_with_flag(reply_full, REPLY_LIMIT) if is_ok else ("", False)
+    return {
+        "thread_id": thread_id,
+        "steps": steps,
+        "command_count": command_count,
+        "web_search_count": 0,
+        "file_change_count": file_count,
+        "tool_count": tool_count,
+        "final_reply": reply_preview,
+        "final_reply_truncated": reply_trunc,
+        "last_message": reply_preview,
+        "last_message_truncated": reply_trunc,
+        "full_response": reply_full if (include_full_response and is_ok) else "",
+        "usage": usage,
+        "raw_usage": raw_usage,
+        "outcome": outcome,
+        "error_message": error_message,
+        "failure_reason": failure_reason,
+        "duration_seconds": duration_seconds,
+        "denied_actions": denied_actions,
+        "warnings": warnings,
+        "init_model": init_model,
+        "init_cwd": init_cwd,
+        "init_permission_mode": init_permission_mode,
+        "result_count": result_count,
+        "result_status": result_status,
+        "result_num_turns": result_num_turns,
+        "result_conversation_id": result_tid,
+        "oversized_lines": oversized_lines,
+        "rate_limit_snapshot": rate_limit_snapshot,
+        "rate_limit_snapshots": rate_limit_snapshots,
+        "total_cost_usd": total_cost_usd,
+    }
+
+
+def classify_claude_cli_terminal(
+    parsed: dict,
+    exit_code: int | None,
+    stderr_text: str = "",
+    *,
+    expected_model: str | None = None,
+    expected_thread_id: str | None = None,
+) -> tuple[str, str | None, str | None, list[str], str]:
+    """Apply strict terminal truth table for official Claude Code CLI dispatches."""
+    warnings = list(parsed.get("warnings") or [])
+    full_response = parsed.get("full_response") or parsed.get("final_reply") or ""
+
+    if parsed.get("denied_actions"):
+        actions = ", ".join(
+            str(a.get("tool_name") or a.get("action") or "blocked") for a in parsed["denied_actions"][:5]
+        )
+        warn_msg = f"执行期间有受限动作被拦截：{actions}"
+        if warn_msg not in warnings:
+            warnings.append(warn_msg)
+
+    if parsed.get("result_count", 0) > 1:
+        return (
+            "failed",
+            "multiple_results",
+            f"Claude CLI emitted {parsed.get('result_count')} result events in a single dispatch",
+            warnings,
+            "",
+        )
+
+    if parsed.get("failure_reason") == "thread_identity_mismatch":
+        return (
+            "failed",
+            "thread_identity_mismatch",
+            parsed.get("error_message") or "Claude CLI init/result session_id mismatch",
+            warnings,
+            "",
+        )
+
+    # Check early process crash / missing result BEFORE model_mismatch so CLI flag/auth stderr isn't hidden.
+    if exit_code not in (0, None) and parsed.get("result_count", 0) == 0:
+        msg = (
+            parsed.get("error_message")
+            or stderr_text.strip()
+            or f"Claude CLI exited with code {exit_code}"
+        )
+        return ("failed", parsed.get("failure_reason") or "nonzero_exit", msg, warnings, "")
+
+    if parsed.get("result_count", 0) == 0:
+        if parsed.get("oversized_lines", 0) > 0:
+            return (
+                "failed",
+                "oversized_event_no_result",
+                "Claude CLI event exceeded maximum line size and no valid result was recorded",
+                warnings,
+                "",
+            )
+        msg = (
+            "Process exited without a recorded Claude CLI result event after restart."
+            + (f" {stderr_text.strip()}" if stderr_text.strip() else "")
+            if exit_code is None
+            else (stderr_text.strip() or "Claude CLI exited without emitting a terminal result")
+        )
+        return ("failed", "missing_result", msg, warnings, "")
+
+    init_model = parsed.get("init_model")
+    if expected_model and not _claude_cli_model_matches(init_model, expected_model):
+        return (
+            "failed",
+            "model_mismatch",
+            f"Claude CLI launched unexpected or missing model {init_model!r} (expected {expected_model!r})",
+            warnings,
+            "",
+        )
+
+    observed_tid = parsed.get("thread_id")
+    if expected_thread_id and observed_tid and observed_tid != expected_thread_id:
+        return (
+            "failed",
+            "resume_thread_mismatch",
+            f"Claude CLI resumed unexpected session {observed_tid} (expected {expected_thread_id})",
+            warnings,
+            "",
+        )
+
+    if exit_code not in (0, None):
+        msg = (
+            parsed.get("error_message")
+            or stderr_text.strip()
+            or f"Claude CLI exited with code {exit_code}"
+        )
+        return ("failed", parsed.get("failure_reason") or "nonzero_exit", msg, warnings, "")
+
+    if parsed.get("outcome") == "completed" and full_response.strip():
+        return ("completed", None, None, warnings, full_response)
+
+    reason = parsed.get("failure_reason") or "claude_cli_error"
+    msg = parsed.get("error_message") or stderr_text.strip() or "Claude CLI did not complete cleanly"
+    return ("failed", reason, msg, warnings, "")
+
+
 def parse_events_for_provider(path: Path | None, provider=PROVIDER_CODEX, *, include_full_response=False):
-    if provider == PROVIDER_CLAUDE_AGY:
+    if provider in (PROVIDER_CLAUDE_AGY, PROVIDER_GEMINI_AGY):
         return parse_claude_events(path, include_full_response=include_full_response)
+    if provider == PROVIDER_CLAUDE_CLI:
+        return parse_claude_cli_events(path, include_full_response=include_full_response)
     return parse_events(path)

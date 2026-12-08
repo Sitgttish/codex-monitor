@@ -42,10 +42,17 @@ def main():
         else (time.monotonic() if args.timeout == 0 else None)
     )
     exec_deadline = None
+    transient_retries = 0
     while True:
         try:
             rec = runner.reconcile(args.dispatch_id)
+            transient_retries = 0
         except (KeyError, ValueError) as exc:
+            # Brief retry window if the user just switched providers on the approval card.
+            if transient_retries < 5 and args.timeout > 0:
+                transient_retries += 1
+                time.sleep(0.05)
+                continue
             rec = dict(dispatch_id=args.dispatch_id, status="not_found", error_message=str(exc))
             code = 2
             break

@@ -1,4 +1,4 @@
-"""Read quota metadata for OpenAI Codex and Google Antigravity CLI (Claude)."""
+"""Read quota metadata for OpenAI Codex, Google Antigravity CLI (Claude), and Official Claude Code CLI."""
 
 from __future__ import annotations
 
@@ -17,7 +17,15 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .claude_agy import PROVIDER_CLAUDE_AGY, agy_available, agy_executable, build_child_env
+from .claude_agy import (
+    PROVIDER_CLAUDE_AGY,
+    PROVIDER_CLAUDE_CLI,
+    PROVIDER_GEMINI_AGY,
+    agy_available,
+    agy_executable,
+    build_child_env,
+)
+from .claude_cli import build_claude_cli_env, claude_cli_available, claude_cli_executable
 from .events import parse_iso_timestamp
 
 TAIL_BYTES = 256 * 1024
@@ -35,6 +43,15 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 AGY_TEXT_ROW_RE = re.compile(
     r"^(Claude and GPT models|Gemini Models)\s+(Weekly Limit Remaining|Five Hour Limit Remaining)\s+(\d{1,3}(?:\.\d+)?)%\s*(.*)$"
 )
+AGY_RESET_DURATION_RE = re.compile(
+    r"resets?\s+in\s+(?:(\d+)\s*d)?\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?",
+    re.IGNORECASE,
+)
+AGY_RATE_LIMIT_RE = re.compile(
+    r"RESOURCE_EXHAUSTED|Third-party quota reached|code\s*429",
+    re.IGNORECASE,
+)
+AGY_MAX_RESET_SECONDS = 7 * 86400
 TZ_OFFSETS = {
     "UTC": 0,
     "GMT": 0,
@@ -453,27 +470,9 @@ def _agy_window(window_minutes, remaining_percent, resets_at, reset_state, now):
     )
 
 
-def parse_agy_usage_json(raw_text, captured_at, now):
-    """Parse `agy usage --json` output strictly for `Claude and GPT models`."""
-    try:
-        payload = json.loads(raw_text)
-    except (ValueError, RecursionError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    cmd = payload.get("command")
-    data = cmd.get("data") if isinstance(cmd, dict) else None
-    groups = data.get("groups") if isinstance(data, dict) else None
-    if not isinstance(groups, list):
-        return None
-
-    matched = [g for g in groups if isinstance(g, dict) and g.get("name") == "Claude and GPT models"]
-    if len(matched) != 1:
-        return None
-    buckets = matched[0].get("buckets")
+def _parse_agy_group_buckets(buckets, provider, limit_id, captured_at, now):
     if not isinstance(buckets, list):
         return None
-
     win_5h = win_7d = None
     for b in buckets:
         if not isinstance(b, dict):
@@ -484,24 +483,29 @@ def parse_agy_usage_json(raw_text, captured_at, now):
         if type(frac) not in (int, float) or not math.isfinite(frac) or not (0.0 <= float(frac) <= 1.0):
             return None
         resets_at, reset_state = _parse_agy_reset_time(b.get("reset_time"))
-        if wtype == "5h" or bid == "3p-5h":
+        disabled = b.get("disabled") is True
+        if wtype == "5h" or bid in ("3p-5h", "gemini-5h"):
             if win_5h is not None:
                 return None
             win_5h = _agy_window(300, float(frac) * 100.0, resets_at, reset_state, now)
-        elif wtype == "weekly" or bid == "3p-weekly":
+            if win_5h is not None and disabled:
+                win_5h["disabled"] = True
+        elif wtype == "weekly" or bid in ("3p-weekly", "gemini-weekly"):
             if win_7d is not None:
                 return None
             win_7d = _agy_window(10080, float(frac) * 100.0, resets_at, reset_state, now)
+            if win_7d is not None and disabled:
+                win_7d["disabled"] = True
 
     if win_5h is None and win_7d is None:
         return None
     stale = bool((win_5h and win_5h.get("reset_expired")) or (win_7d and win_7d.get("reset_expired")))
     return dict(
         available=True,
-        provider=PROVIDER_CLAUDE_AGY,
+        provider=provider,
         source="live_cli",
         plan_type="google_subscription",
-        limit_id="claude_and_gpt",
+        limit_id=limit_id,
         primary=win_5h or win_7d,
         secondary=win_7d if win_5h else None,
         credits=None,
@@ -510,12 +514,52 @@ def parse_agy_usage_json(raw_text, captured_at, now):
     )
 
 
-def parse_agy_usage_text(raw_text, captured_at, now):
-    """Fallback bounded text parser for `agy usage` stripping ANSI and CR spinners."""
+def parse_agy_usage_json_groups(raw_text, captured_at, now):
+    """Parse `agy usage --json` into independent snapshots for both Google pools."""
+    out = {PROVIDER_CLAUDE_AGY: None, PROVIDER_GEMINI_AGY: None}
+    try:
+        payload = json.loads(raw_text)
+    except (ValueError, RecursionError):
+        return out
+    if not isinstance(payload, dict):
+        return out
+    cmd = payload.get("command")
+    data = cmd.get("data") if isinstance(cmd, dict) else None
+    groups = data.get("groups") if isinstance(data, dict) else None
+    if not isinstance(groups, list):
+        return out
+
+    specs = (
+        ("Claude and GPT models", PROVIDER_CLAUDE_AGY, "claude_and_gpt"),
+        ("Gemini Models", PROVIDER_GEMINI_AGY, "gemini"),
+    )
+    for group_name, prov, limit_id in specs:
+        matched = [g for g in groups if isinstance(g, dict) and g.get("name") == group_name]
+        if len(matched) == 1:
+            out[prov] = _parse_agy_group_buckets(matched[0].get("buckets"), prov, limit_id, captured_at, now)
+    return out
+
+
+def parse_agy_usage_json(raw_text, captured_at, now):
+    """Parse `agy usage --json` output strictly for `Claude and GPT models`."""
+    return parse_agy_usage_json_groups(raw_text, captured_at, now).get(PROVIDER_CLAUDE_AGY)
+
+
+def parse_gemini_usage_json(raw_text, captured_at, now):
+    """Parse `agy usage --json` output strictly for `Gemini Models`."""
+    return parse_agy_usage_json_groups(raw_text, captured_at, now).get(PROVIDER_GEMINI_AGY)
+
+
+def parse_agy_usage_text_groups(raw_text, captured_at, now):
+    """Fallback bounded text parser for `agy usage` returning both Google pools."""
+    out = {PROVIDER_CLAUDE_AGY: None, PROVIDER_GEMINI_AGY: None}
     if not isinstance(raw_text, str):
-        return None
+        return out
     cleaned = ANSI_RE.sub("", raw_text)
-    win_5h = win_7d = None
+    by_group = {
+        "Claude and GPT models": {"5h": None, "7d": None, "invalid": False},
+        "Gemini Models": {"5h": None, "7d": None, "invalid": False},
+    }
     for raw_line in cleaned.splitlines():
         line = raw_line.split("\r")[-1].strip()
         if not line:
@@ -524,41 +568,66 @@ def parse_agy_usage_text(raw_text, captured_at, now):
         if not m:
             continue
         group_name, window_name, pct_str, reset_raw = m.groups()
-        if group_name != "Claude and GPT models":
+        bucket = by_group.get(group_name)
+        if bucket is None or bucket["invalid"]:
             continue
         try:
             pct = float(pct_str)
         except ValueError:
-            return None
+            bucket["invalid"] = True
+            continue
         if not math.isfinite(pct) or not (0.0 <= pct <= 100.0):
-            return None
+            bucket["invalid"] = True
+            continue
         resets_at, reset_state = _parse_agy_reset_time(reset_raw)
         if window_name == "Five Hour Limit Remaining":
-            if win_5h is not None:
-                return None
-            win_5h = _agy_window(300, pct, resets_at, reset_state, now)
+            if bucket["5h"] is not None:
+                bucket["invalid"] = True
+                continue
+            bucket["5h"] = _agy_window(300, pct, resets_at, reset_state, now)
         elif window_name == "Weekly Limit Remaining":
-            if win_7d is not None:
-                return None
-            win_7d = _agy_window(10080, pct, resets_at, reset_state, now)
-    if win_5h is None and win_7d is None:
-        return None
-    stale = bool((win_5h and win_5h.get("reset_expired")) or (win_7d and win_7d.get("reset_expired")))
-    return dict(
-        available=True,
-        provider=PROVIDER_CLAUDE_AGY,
-        source="live_cli",
-        plan_type="google_subscription",
-        limit_id="claude_and_gpt",
-        primary=win_5h or win_7d,
-        secondary=win_7d if win_5h else None,
-        credits=None,
-        captured_at=captured_at,
-        stale=stale,
-    )
+            if bucket["7d"] is not None:
+                bucket["invalid"] = True
+                continue
+            bucket["7d"] = _agy_window(10080, pct, resets_at, reset_state, now)
+
+    for group_name, prov, limit_id in (
+        ("Claude and GPT models", PROVIDER_CLAUDE_AGY, "claude_and_gpt"),
+        ("Gemini Models", PROVIDER_GEMINI_AGY, "gemini"),
+    ):
+        bucket = by_group[group_name]
+        if bucket["invalid"]:
+            continue
+        win_5h, win_7d = bucket["5h"], bucket["7d"]
+        if win_5h is None and win_7d is None:
+            continue
+        stale = bool((win_5h and win_5h.get("reset_expired")) or (win_7d and win_7d.get("reset_expired")))
+        out[prov] = dict(
+            available=True,
+            provider=prov,
+            source="live_cli",
+            plan_type="google_subscription",
+            limit_id=limit_id,
+            primary=win_5h or win_7d,
+            secondary=win_7d if win_5h else None,
+            credits=None,
+            captured_at=captured_at,
+            stale=stale,
+        )
+    return out
 
 
-def _normalize_agy_cached(raw, now):
+def parse_agy_usage_text(raw_text, captured_at, now):
+    """Fallback bounded text parser for `agy usage` (Claude and GPT models)."""
+    return parse_agy_usage_text_groups(raw_text, captured_at, now).get(PROVIDER_CLAUDE_AGY)
+
+
+def parse_gemini_usage_text(raw_text, captured_at, now):
+    """Fallback bounded text parser for `agy usage` (Gemini Models)."""
+    return parse_agy_usage_text_groups(raw_text, captured_at, now).get(PROVIDER_GEMINI_AGY)
+
+
+def _normalize_agy_cached(raw, now, *, provider=PROVIDER_CLAUDE_AGY, limit_id="claude_and_gpt"):
     if not isinstance(raw, dict) or raw.get("available") is not True:
         return None
     captured = raw.get("captured_at")
@@ -580,27 +649,56 @@ def _normalize_agy_cached(raw, now):
         if resets is not None and (type(resets) is not int or resets <= 86400):
             resets = None
             reset_state = "not_started"
-        return _agy_window(mins, float(rem), resets, reset_state, now)
+        out_w = _agy_window(mins, float(rem), resets, reset_state, now)
+        if out_w is not None and w.get("disabled") is True:
+            out_w["disabled"] = True
+        return out_w
 
     primary = norm_win(raw.get("primary"))
     secondary = norm_win(raw.get("secondary"))
     if primary is None and secondary is None:
         return None
     age = max(0.0, now - captured_ts)
+    present_wins = [w for w in (primary, secondary) if w is not None]
     expired = bool((primary and primary.get("reset_expired")) or (secondary and secondary.get("reset_expired")))
+    all_expired = bool(present_wins) and all(w.get("reset_expired") for w in present_wins)
+    raw_blocked_until = raw.get("blocked_until")
+    blocked_until = (
+        int(raw_blocked_until)
+        if type(raw_blocked_until) in (int, float) and raw_blocked_until > 86400
+        else None
+    )
+    raw_allowed = raw.get("ordinary_usage_allowed")
+    if blocked_until is not None:
+        allowed = False if now < blocked_until else None
+    else:
+        allowed = None if all_expired else (raw_allowed if isinstance(raw_allowed, bool) else None)
     source = "cached_cli" if age > 60 else (raw.get("source") or "cached_cli")
     return dict(
         available=True,
-        provider=PROVIDER_CLAUDE_AGY,
+        provider=provider,
         source=source,
         plan_type=raw.get("plan_type") or "google_subscription",
-        limit_id=raw.get("limit_id") or "claude_and_gpt",
+        limit_id=raw.get("limit_id") or limit_id,
         primary=primary,
         secondary=secondary,
         credits=None,
+        ordinary_usage_allowed=allowed,
+        blocked_until=blocked_until if (blocked_until is not None and now < blocked_until) else None,
         captured_at=captured,
         stale=bool(expired or age > 300),
     )
+
+
+def _parse_agy_reset_seconds(error_text):
+    if not isinstance(error_text, str) or not error_text.strip():
+        return None
+    m = AGY_RESET_DURATION_RE.search(error_text)
+    if not m:
+        return None
+    days, hours, mins, secs = (int(g) if g else 0 for g in m.groups())
+    total = days * 86400 + hours * 3600 + mins * 60 + secs
+    return min(total, AGY_MAX_RESET_SECONDS) if total > 0 else None
 
 
 def _run_bounded_agy_usage(agy_bin, args, cwd, env, timeout):
@@ -666,12 +764,29 @@ def _run_bounded_agy_usage(agy_bin, args, cwd, env, timeout):
 
 
 class AgyQuota:
-    """Cached and live quota reader for the Google subscription Claude pool (`agy usage`)."""
+    """Cached and live quota reader for Google Antigravity CLI pools (`agy usage`).
 
-    def __init__(self, data_dir, timeout=AGY_QUOTA_TIMEOUT):
+    Supports independent snapshots & caches for `claude_agy` ("Claude and GPT models")
+    and `gemini_agy` ("Gemini Models"). When linked via `sibling`, a single live
+    `agy usage --json` call populates both pool caches without spawning a second CLI.
+    """
+
+    def __init__(
+        self,
+        data_dir,
+        timeout=AGY_QUOTA_TIMEOUT,
+        *,
+        provider=PROVIDER_CLAUDE_AGY,
+        limit_id="claude_and_gpt",
+        cache_name="claude_agy_quota_cache.json",
+        sibling=None,
+    ):
         self.data_dir = Path(data_dir)
-        self.path = self.data_dir / "claude_agy_quota_cache.json"
+        self.provider = provider
+        self.limit_id = limit_id
+        self.path = self.data_dir / cache_name
         self.timeout = timeout
+        self.sibling = sibling
         self._mutex = threading.Lock()
         self._write_mutex = threading.Lock()
         self._refresh_cond = threading.Condition()
@@ -681,6 +796,9 @@ class AgyQuota:
         self._last_failure_msg = None
         self._cache_stamp = None
         self._cache = None
+
+    def _pool_label(self):
+        return "Gemini" if self.provider == PROVIDER_GEMINI_AGY else "Claude"
 
     def _read_cache_raw(self):
         try:
@@ -701,25 +819,49 @@ class AgyQuota:
             self._cache_stamp = None
         return self._cache
 
+    def _save_snapshot(self, snapshot, now):
+        from .store import atomic_write, locked
+
+        saved = dict(snapshot)
+        with locked(self.data_dir, self._write_mutex), self._mutex:
+            previous = self._read_cache_raw()
+            prev_ts = _timestamp(previous.get("captured_at")) if isinstance(previous, dict) else None
+            # N1: Preserve active 429 block until blocked_until expires so live refreshes
+            # never prematurely clear a recorded rate-limit circuit breaker.
+            if (
+                isinstance(previous, dict)
+                and previous.get("ordinary_usage_allowed") is False
+                and isinstance(previous.get("blocked_until"), (int, float))
+                and float(previous["blocked_until"]) > now
+            ):
+                saved["ordinary_usage_allowed"] = False
+                saved["blocked_until"] = previous["blocked_until"]
+            if prev_ts is None or prev_ts <= now:
+                atomic_write(self.path, json.dumps(saved, ensure_ascii=False))
+                self._cache = saved
+                self._cache_stamp = None
+        return saved
+
     def read_cached(self):
         """Read-only cache lookup. Never spawns an `agy` subprocess."""
         now = time.time()
         with self._mutex:
             raw = self._read_cache_raw()
-        norm = _normalize_agy_cached(raw, now) if raw else None
+        norm = _normalize_agy_cached(raw, now, provider=self.provider, limit_id=self.limit_id) if raw else None
         if norm is not None:
             return norm
+        lbl = self._pool_label()
         err = (
-            "未检测到本机 agy CLI（Claude 通道可选，不影响 Codex）"
+            f"未检测到本机 agy CLI（{lbl} 通道可选，不影响 Codex）"
             if not agy_available()
-            else "尚未校准 Google 订阅 Claude 额度，点击「刷新额度」即可免 Token 获取"
+            else f"尚未校准 Google 订阅 {lbl} 额度，点击「刷新 {lbl}」即可免 Token 获取"
         )
         return dict(
             available=False,
-            provider=PROVIDER_CLAUDE_AGY,
+            provider=self.provider,
             source="unavailable",
             plan_type="google_subscription",
-            limit_id="claude_and_gpt",
+            limit_id=self.limit_id,
             primary=None,
             secondary=None,
             credits=None,
@@ -729,8 +871,6 @@ class AgyQuota:
         )
 
     def _query_live_once(self):
-        from .store import atomic_write, locked
-
         try:
             agy_bin = agy_executable()
         except FileNotFoundError:
@@ -738,7 +878,7 @@ class AgyQuota:
 
         cwd = self.data_dir if self.data_dir.is_dir() and not self.data_dir.is_symlink() else Path("/tmp")
         env = build_child_env(agy_bin=agy_bin)
-        snapshot = None
+        parsed_groups = {PROVIDER_CLAUDE_AGY: None, PROVIDER_GEMINI_AGY: None}
         error = None
         now = time.time()
         stamp = datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="microseconds")
@@ -746,18 +886,21 @@ class AgyQuota:
         try:
             rc, out, err = _run_bounded_agy_usage(agy_bin, ["usage", "--json"], cwd, env, self.timeout)
             if rc == 0 and out.strip():
-                snapshot = parse_agy_usage_json(out, stamp, now)
-            if snapshot is None:
+                parsed_groups = parse_agy_usage_json_groups(out, stamp, now)
+            if parsed_groups.get(self.provider) is None:
                 # Fallback to plain `agy usage` if this build does not support `--json`.
                 if rc != 0 and ("unknown flag" in err.lower() or "flag provided" in err.lower()):
                     rc2, out2, err2 = _run_bounded_agy_usage(agy_bin, ["usage"], cwd, env, self.timeout)
                     if rc2 == 0 and out2.strip():
-                        snapshot = parse_agy_usage_text(out2, stamp, now)
+                        parsed_groups = parse_agy_usage_text_groups(out2, stamp, now)
                     else:
                         err = err2 or err
                 elif rc == 0 and out.strip():
-                    snapshot = parse_agy_usage_text(out, stamp, now)
-            if snapshot is None:
+                    text_groups = parse_agy_usage_text_groups(out, stamp, now)
+                    for k, v in text_groups.items():
+                        if parsed_groups.get(k) is None and v is not None:
+                            parsed_groups[k] = v
+            if parsed_groups.get(self.provider) is None:
                 lower_err = (err + "\n" + out).lower()
                 if any(
                     tok in lower_err
@@ -773,26 +916,78 @@ class AgyQuota:
                 elif rc != 0:
                     error = f"Agy usage exited with code {rc}"
                 else:
-                    error = "Agy usage returned no parseable Claude quota"
+                    error = f"Agy usage returned no parseable {self._pool_label()} quota"
         except _RpcFailure as exc:
             error = str(exc)
         except OSError:
             error = "Unable to run Antigravity CLI (agy usage)"
 
+        # Opportunistically persist sibling pool from the same `agy usage` call.
+        if self.sibling is not None:
+            sib_snap = parsed_groups.get(self.sibling.provider)
+            if sib_snap is not None:
+                try:
+                    self.sibling._save_snapshot(sib_snap, now)
+                except (OSError, ValueError):
+                    pass
+
+        snapshot = parsed_groups.get(self.provider)
         if snapshot is not None:
             try:
-                with locked(self.data_dir, self._write_mutex), self._mutex:
-                    previous = self._read_cache_raw()
-                    prev_ts = _timestamp(previous.get("captured_at")) if isinstance(previous, dict) else None
-                    if prev_ts is None or prev_ts <= now:
-                        atomic_write(self.path, json.dumps(snapshot, ensure_ascii=False))
-                        self._cache = snapshot
-                        self._cache_stamp = None
+                saved = self._save_snapshot(snapshot, now)
             except (OSError, ValueError):
-                return dict(snapshot, error="Claude quota calibrated, but local cache could not be saved")
-            return snapshot
+                return dict(snapshot, error=f"{self._pool_label()} quota calibrated, but local cache could not be saved")
+            return saved
 
-        return dict(self.read_cached(), error=error or "Unable to fetch Claude quota")
+        return dict(self.read_cached(), error=error or f"Unable to fetch {self._pool_label()} quota")
+
+    def record_rate_limit_error(self, error_text, *, now=None):
+        """Passively record a 429 / RESOURCE_EXHAUSTED error strictly for this pool."""
+        from .store import atomic_write, locked
+
+        if not isinstance(error_text, str) or not AGY_RATE_LIMIT_RE.search(error_text):
+            return None
+        now_ts = time.time() if now is None else float(now)
+        reset_sec = _parse_agy_reset_seconds(error_text) or 1800
+        resets_at = int(now_ts + reset_sec)
+        win_mins = 10080 if reset_sec > 5 * 3600 else 300
+        stamp = datetime.fromtimestamp(now_ts, timezone.utc).isoformat(timespec="microseconds")
+        exhausted_win = _agy_window(win_mins, 0.0, resets_at, "scheduled", now_ts)
+
+        try:
+            with locked(self.data_dir, self._write_mutex), self._mutex:
+                previous = self._read_cache_raw()
+                primary = exhausted_win
+                secondary = None
+                if isinstance(previous, dict) and previous.get("available") is True:
+                    old_p = previous.get("primary")
+                    old_s = previous.get("secondary")
+                    if win_mins == 10080:
+                        primary = old_p if isinstance(old_p, dict) and old_p.get("window_minutes") == 300 else exhausted_win
+                        secondary = exhausted_win if primary is not exhausted_win else None
+                    else:
+                        primary = exhausted_win
+                        secondary = old_s if isinstance(old_s, dict) and old_s.get("window_minutes") == 10080 else None
+                snapshot = dict(
+                    available=True,
+                    provider=self.provider,
+                    source="live_event",
+                    plan_type="google_subscription",
+                    limit_id=self.limit_id,
+                    primary=primary,
+                    secondary=secondary,
+                    credits=None,
+                    ordinary_usage_allowed=False,
+                    blocked_until=resets_at,
+                    captured_at=stamp,
+                    stale=False,
+                )
+                atomic_write(self.path, json.dumps(snapshot, ensure_ascii=False))
+                self._cache = snapshot
+                self._cache_stamp = None
+                return _normalize_agy_cached(snapshot, now_ts, provider=self.provider, limit_id=self.limit_id) or snapshot
+        except (OSError, ValueError):
+            return None
 
     def refresh_live(self, *, force=False):
         """Live quota refresh with concurrent-call coalescing and short failure cooldown."""
@@ -815,10 +1010,442 @@ class AgyQuota:
         try:
             res = self._query_live_once()
         except Exception:
-            res = dict(self.read_cached(), error="Unexpected error while refreshing Claude quota")
+            res = dict(self.read_cached(), error=f"Unexpected error while refreshing {self._pool_label()} quota")
         finally:
             if res is None:
-                res = dict(self.read_cached(), error="Claude quota refresh aborted unexpectedly")
+                res = dict(self.read_cached(), error=f"{self._pool_label()} quota refresh aborted unexpectedly")
+            with self._refresh_cond:
+                self._refreshing = False
+                self._last_refresh_result = res
+                if res.get("error"):
+                    self._last_failure_at = time.monotonic()
+                    self._last_failure_msg = res.get("error")
+                else:
+                    self._last_failure_at = -math.inf
+                    self._last_failure_msg = None
+                self._refresh_cond.notify_all()
+        return res
+
+
+class GeminiAgyQuota(AgyQuota):
+    """Independent cached and live quota reader for the Google `Gemini Models` pool."""
+
+    def __init__(self, data_dir, timeout=AGY_QUOTA_TIMEOUT, *, sibling=None):
+        super().__init__(
+            data_dir,
+            timeout=timeout,
+            provider=PROVIDER_GEMINI_AGY,
+            limit_id="gemini",
+            cache_name="gemini_agy_quota_cache.json",
+            sibling=sibling,
+        )
+
+
+# ==========================================================================
+# Official Claude Code CLI (`claude -p`) Quota (0-token passive event capture)
+# ==========================================================================
+
+CLAUDE_CLI_AUTH_TIMEOUT = 8
+CLAUDE_CLI_FAILURE_COOLDOWN = 10.0
+
+
+def _num(value) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    return None
+
+
+def _iso_utc(ts: float | None = None) -> str:
+    dt = datetime.now(timezone.utc) if ts is None else datetime.fromtimestamp(ts, timezone.utc)
+    return dt.isoformat(timespec="microseconds")
+
+
+def _empty_claude_cli_quota(
+    error: str | None = None,
+    plan_type: str | None = None,
+    note: str | None = None,
+) -> dict:
+    return {
+        "available": False,
+        "provider": PROVIDER_CLAUDE_CLI,
+        "source": "unavailable",
+        "plan_type": plan_type or "claude_subscription",
+        "limit_id": "claude_cli",
+        "primary": None,
+        "secondary": None,
+        "credits": None,
+        "ordinary_usage_allowed": None,
+        "captured_at": None,
+        "stale": True,
+        "error": error,
+        "note": note,
+    }
+
+
+def _claude_cli_plan_type(raw_tier: str | None) -> str:
+    if not isinstance(raw_tier, str) or not raw_tier.strip():
+        return "claude_subscription"
+    t = raw_tier.strip().lower()
+    if "max" in t:
+        return "claude_max"
+    if "pro" in t:
+        return "claude_pro"
+    if "team" in t:
+        return "claude_team"
+    if "enterprise" in t:
+        return "claude_enterprise"
+    return "claude_subscription"
+
+
+def _build_claude_cli_window(raw_win: dict, label: str, window_minutes: int, now: float) -> dict | None:
+    if not isinstance(raw_win, dict):
+        return None
+    util = _num(raw_win.get("utilization"))
+    if util is None or util < 0:
+        return None
+    # Official Claude Code CLI emits utilization as a 0..1 fraction (e.g., 0.01 = 1%);
+    # defensively interpret values > 1.0 as already in 0..100 percent scale.
+    pct_val = util * 100.0 if util <= 1.0 else util
+    used_pct = round(max(0.0, min(100.0, pct_val)), 1)
+    rem_pct = round(max(0.0, min(100.0, 100.0 - used_pct)), 1)
+    raw_reset = _num(raw_win.get("resetsAt"))
+    resets_at = int(raw_reset) if raw_reset is not None and raw_reset > 86400 else None
+    expired = resets_at is not None and resets_at <= now
+    reset_state = "scheduled" if resets_at is not None else "unknown"
+    return {
+        "label": label,
+        "window_minutes": window_minutes,
+        "used_percent": used_pct,
+        "remaining_percent": rem_pct,
+        "resets_at": resets_at,
+        "reset_expired": expired,
+        "reset_state": reset_state,
+    }
+
+
+def parse_claude_cli_rate_limit(
+    rate_limit_info: dict,
+    captured_at: str | None = None,
+    now: float | None = None,
+    *,
+    plan_type: str | None = None,
+) -> dict | None:
+    """Normalize `rate_limit_event.rate_limit_info` from `claude -p --output-format stream-json`."""
+    if not isinstance(rate_limit_info, dict):
+        return None
+    now = time.time() if now is None else now
+    stamp = captured_at if isinstance(captured_at, str) and parse_iso_timestamp(captured_at) is not None else _iso_utc(now)
+
+    primary = None
+    secondary = None
+    unified = rate_limit_info.get("unifiedWindows")
+    if isinstance(unified, dict):
+        five_h = unified.get("five_hour")
+        seven_d = unified.get("seven_day")
+        if isinstance(five_h, dict):
+            primary = _build_claude_cli_window(five_h, "5小时限额", 300, now)
+        if isinstance(seven_d, dict):
+            secondary = _build_claude_cli_window(seven_d, "周限额（7天）", 10080, now)
+
+    if primary is None and secondary is None:
+        rlt = str(rate_limit_info.get("rateLimitType") or "").lower()
+        if rlt == "five_hour":
+            primary = _build_claude_cli_window(rate_limit_info, "5小时限额", 300, now)
+        elif rlt == "seven_day":
+            secondary = _build_claude_cli_window(rate_limit_info, "周限额（7天）", 10080, now)
+
+    if primary is None and secondary is None:
+        return None
+
+    status = str(rate_limit_info.get("status") or "").lower()
+    allowed = None if not status else (status in ("allowed", "allowed_warning"))
+    return {
+        "available": True,
+        "provider": PROVIDER_CLAUDE_CLI,
+        "source": "live_event",
+        "plan_type": plan_type or "claude_subscription",
+        "limit_id": "claude_cli",
+        "primary": primary,
+        "secondary": secondary,
+        "credits": None,
+        "ordinary_usage_allowed": allowed,
+        "captured_at": stamp,
+        "stale": False,
+        "error": None,
+        "note": None,
+    }
+
+
+def _normalize_claude_cli_cached(raw: dict, now: float) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    plan_type = raw.get("plan_type") if isinstance(raw.get("plan_type"), str) else "claude_subscription"
+    if not raw.get("available"):
+        if raw.get("plan_type"):
+            return _empty_claude_cli_quota(
+                raw.get("error") if isinstance(raw.get("error"), str) else None,
+                plan_type=plan_type,
+                note=raw.get("note") if isinstance(raw.get("note"), str) else None,
+            )
+        return None
+    stamp = raw.get("captured_at")
+    ts = parse_iso_timestamp(stamp) if isinstance(stamp, str) else None
+    if ts is None:
+        return None
+
+    def _norm_win(w):
+        if not isinstance(w, dict):
+            return None
+        mins = _num(w.get("window_minutes"))
+        rem = _num(w.get("remaining_percent"))
+        if mins is None or rem is None or mins <= 0:
+            return None
+        rem = round(max(0.0, min(100.0, rem)), 1)
+        used = round(max(0.0, min(100.0, 100.0 - rem)), 1)
+        resets_at = _num(w.get("resets_at"))
+        resets_int = int(resets_at) if resets_at is not None and resets_at > 86400 else None
+        expired = resets_int is not None and resets_int <= now
+        label = w.get("label") if isinstance(w.get("label"), str) and w["label"] else _label(int(mins))
+        return {
+            "label": label,
+            "window_minutes": int(mins),
+            "used_percent": used,
+            "remaining_percent": rem,
+            "resets_at": resets_int,
+            "reset_expired": expired,
+            "reset_state": "scheduled" if resets_int is not None else "unknown",
+        }
+
+    primary = _norm_win(raw.get("primary"))
+    secondary = _norm_win(raw.get("secondary"))
+    if primary is None and secondary is None:
+        return None
+    age = now - ts
+    present_wins = [w for w in (primary, secondary) if w is not None]
+    all_expired = bool(present_wins) and all(w["reset_expired"] for w in present_wins)
+    raw_allowed = raw.get("ordinary_usage_allowed")
+    allowed = None if all_expired else (raw_allowed if isinstance(raw_allowed, bool) else None)
+    return {
+        "available": True,
+        "provider": PROVIDER_CLAUDE_CLI,
+        "source": "live_event" if age < 60 else "cached_event",
+        "plan_type": plan_type,
+        "limit_id": "claude_cli",
+        "primary": primary,
+        "secondary": secondary,
+        "credits": None,
+        "ordinary_usage_allowed": allowed,
+        "captured_at": stamp,
+        "stale": age > 3600,
+        "error": None,
+        "note": None,
+    }
+
+
+def _run_claude_auth_isolated(exe: str, timeout: float) -> tuple[int, bytes]:
+    """Run `claude auth status` with DEVNULL stdin and its own process group."""
+    proc = subprocess.Popen(
+        [exe, "auth", "status"],
+        env=build_claude_cli_env(claude_bin=exe),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        stdout_bytes, _ = proc.communicate(timeout=timeout)
+        return proc.returncode, stdout_bytes
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
+    finally:
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+
+class ClaudeCliQuota:
+    """Passive zero-token quota cache for official Claude Code CLI (`claude -p`).
+
+    Real 5h/7d utilization windows are captured automatically from `rate_limit_event`
+    emitted during normal dispatches (merged per window with monotonic `captured_at`).
+    `refresh_live` runs `claude auth status` (zero tokens, DEVNULL stdin) to verify
+    OAuth login & subscription tier without burning quota.
+    """
+
+    def __init__(self, data_dir: Path, timeout: float = CLAUDE_CLI_AUTH_TIMEOUT):
+        self.data_dir = Path(data_dir)
+        self.timeout = timeout
+        self._lock = threading.Lock()
+        self._refresh_cond = threading.Condition(self._lock)
+        self._refreshing = False
+        self._last_refresh_result: dict | None = None
+        self._last_failure_at = -math.inf
+        self._last_failure_msg: str | None = None
+
+    @property
+    def cache_file(self) -> Path:
+        return self.data_dir / "claude_cli_quota_cache.json"
+
+    def _read_cache_dict(self) -> dict | None:
+        path = self.cache_file
+        try:
+            if not path.is_file() or path.is_symlink():
+                return None
+            if path.stat().st_size > CACHE_BYTES:
+                return None
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    def _save_cache_dict(self, snapshot: dict) -> None:
+        try:
+            if self.data_dir.is_symlink():
+                return
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            path = self.cache_file
+            if path.is_symlink():
+                return
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            payload = json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n"
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, payload.encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def read_cached(self, now: float | None = None) -> dict:
+        now = time.time() if now is None else now
+        raw = self._read_cache_dict()
+        if raw is not None:
+            norm = _normalize_claude_cli_cached(raw, now)
+            if norm is not None:
+                return norm
+        if not claude_cli_available():
+            return _empty_claude_cli_quota(note="未检测到本机 claude CLI（可忽略）")
+        return _empty_claude_cli_quota(note="尚未同步官方 Claude 额度（执行一次派单后将自动获取，或点刷新核验登录）")
+
+    def update_from_rate_limit_event(
+        self,
+        rate_limit_info: dict,
+        *,
+        captured_at: str | None = None,
+        plan_type: str | None = None,
+        now: float | None = None,
+    ) -> dict | None:
+        now_ts = time.time() if now is None else now
+        existing = self._read_cache_dict()
+        inherited_plan = plan_type or (existing.get("plan_type") if isinstance(existing, dict) else None)
+        snap = parse_claude_cli_rate_limit(rate_limit_info, captured_at, now_ts, plan_type=inherited_plan)
+        if snap is None:
+            return None
+
+        if isinstance(existing, dict) and existing.get("available"):
+            existing_ts = parse_iso_timestamp(existing.get("captured_at"))
+            incoming_ts = parse_iso_timestamp(snap.get("captured_at"))
+            if existing_ts is not None and incoming_ts is not None and incoming_ts < existing_ts:
+                # Never clobber newer quota data with an older/out-of-order dispatch.
+                return _normalize_claude_cli_cached(existing, now_ts)
+            # Merge per window: preserve any existing non-expired window missing from the new event.
+            for win_key in ("primary", "secondary"):
+                if snap.get(win_key) is None and isinstance(existing.get(win_key), dict):
+                    old_win = existing[win_key]
+                    old_reset = _num(old_win.get("resets_at"))
+                    if old_reset is None or old_reset > now_ts:
+                        snap[win_key] = dict(old_win)
+
+        self._save_cache_dict(snap)
+        return _normalize_claude_cli_cached(snap, now_ts) or snap
+
+    def _check_auth_once(self) -> dict:
+        cached = self.read_cached()
+        exe = claude_cli_executable()
+        if not exe:
+            return dict(cached, error="未检测到本机 claude CLI")
+        try:
+            rc, stdout_bytes = _run_claude_auth_isolated(exe, self.timeout)
+        except subprocess.TimeoutExpired:
+            return dict(cached, error="校验 claude 登录状态超时")
+        except OSError:
+            return dict(cached, error="无法启动 claude auth status")
+
+        raw_out = stdout_bytes.decode("utf-8", errors="replace")
+        start = raw_out.find("{")
+        auth_obj = None
+        if start != -1:
+            try:
+                auth_obj, _ = json.JSONDecoder().raw_decode(raw_out[start:])
+            except ValueError:
+                auth_obj = None
+
+        if not isinstance(auth_obj, dict):
+            if rc != 0:
+                return dict(cached, error="claude auth status 返回异常，请确认已完成 claude auth login")
+            return cached
+
+        if not auth_obj.get("loggedIn"):
+            return _empty_claude_cli_quota(error="本机 claude CLI 尚未登录，请在终端运行 claude auth login")
+
+        plan_type = _claude_cli_plan_type(auth_obj.get("subscriptionType") or auth_obj.get("planTier"))
+        # Re-read cache after subprocess returns so we never overwrite a dispatch that finalized in the meantime.
+        latest = self.read_cached()
+        if latest.get("available"):
+            updated = dict(latest, plan_type=plan_type, error=None, note=None)
+            self._save_cache_dict(updated)
+            return updated
+
+        tier_label = "Claude Max" if plan_type == "claude_max" else "Claude Pro" if plan_type == "claude_pro" else "Claude 订阅"
+        note = f"已登录 {tier_label}（免 Token 校验通过）；完成一次官方 Claude 派单后将自动同步 5 小时/周限额。"
+        info_snap = _empty_claude_cli_quota(error=None, plan_type=plan_type, note=note)
+        self._save_cache_dict(info_snap)
+        return info_snap
+
+    def refresh_live(self, force: bool = False) -> dict:
+        with self._refresh_cond:
+            if self._refreshing:
+                while self._refreshing:
+                    self._refresh_cond.wait(timeout=self.timeout + 2)
+                if self._last_refresh_result is not None:
+                    return dict(self._last_refresh_result)
+                return self.read_cached()
+            if (
+                not force
+                and self._last_failure_msg
+                and (time.monotonic() - self._last_failure_at) < CLAUDE_CLI_FAILURE_COOLDOWN
+            ):
+                return dict(self.read_cached(), error=self._last_failure_msg)
+            self._refreshing = True
+
+        res = None
+        try:
+            res = self._check_auth_once()
+        except Exception:
+            res = dict(self.read_cached(), error="校验官方 Claude 登录状态时发生异常")
+        finally:
+            if res is None:
+                res = dict(self.read_cached(), error="官方 Claude 校验异常中断")
             with self._refresh_cond:
                 self._refreshing = False
                 self._last_refresh_result = res

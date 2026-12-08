@@ -39,6 +39,35 @@ type OverviewFilter = 'all' | 'running' | 'pending_approval' | 'completed';
 
 const DEFAULT_EFFORTS: EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 const CLAUDE_EFFORTS: EffortLevel[] = ['low', 'medium', 'high'];
+const GEMINI_CARBON_EFFORTS: EffortLevel[] = ['low', 'medium', 'high'];
+const GEMINI_EXTENDED_EFFORTS: EffortLevel[] = ['low', 'medium', 'high', 'xhigh'];
+const CLAUDE_CLI_EFFORTS: EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+const GEMINI_FALLBACK_MODELS: ModelOption[] = [
+  {
+    slug: 'gemini-4-carbon',
+    display_name: 'Gemini 4 Carbon',
+    description: 'Google 订阅 · 深度推演、长链路疑难排查与第三家族独立只读审查',
+    default_effort: 'high',
+    efforts: GEMINI_CARBON_EFFORTS,
+    provider: 'gemini_agy',
+  },
+  {
+    slug: 'gemini-4-hydrogen',
+    display_name: 'Gemini 4 Hydrogen',
+    description: 'Google 订阅 · 低成本高吞吐只读大文本摘要与批量提取',
+    default_effort: 'high',
+    efforts: GEMINI_EXTENDED_EFFORTS,
+    provider: 'gemini_agy',
+  },
+  {
+    slug: 'gemini-4-neon',
+    display_name: 'Gemini 4 Neon',
+    description: 'Google 订阅 · 隔离上下文独立推演（支持 xhigh）',
+    default_effort: 'high',
+    efforts: GEMINI_EXTENDED_EFFORTS,
+    provider: 'gemini_agy',
+  },
+];
 const CLAUDE_FALLBACK_MODELS: ModelOption[] = [
   {
     slug: 'claude-opus-5-5',
@@ -57,21 +86,68 @@ const CLAUDE_FALLBACK_MODELS: ModelOption[] = [
     provider: 'claude_agy',
   },
 ];
+const CLAUDE_CLI_FALLBACK_MODELS: ModelOption[] = [
+  {
+    slug: 'claude-fable-5-2',
+    display_name: 'Claude Fable 5.2',
+    description: 'Claude 订阅 · 长程重构、前端视觉调试与跨族终审',
+    default_effort: 'high',
+    efforts: CLAUDE_CLI_EFFORTS,
+    provider: 'claude_cli',
+  },
+  {
+    slug: 'claude-opus-5-5',
+    display_name: 'Claude Opus 5.5',
+    description: 'Claude 订阅 · 高精度深度推理与架构审计（官方 CLI）',
+    default_effort: 'high',
+    efforts: CLAUDE_CLI_EFFORTS,
+    provider: 'claude_cli',
+  },
+  {
+    slug: 'claude-sonnet-5-5',
+    display_name: 'Claude Sonnet 5.5',
+    description: 'Claude 订阅 · 高速高性价比审校与迭代（官方 CLI）',
+    default_effort: 'high',
+    efforts: CLAUDE_CLI_EFFORTS,
+    provider: 'claude_cli',
+  },
+];
 
 function providerOf(obj?: { provider?: DispatchProvider } | null): DispatchProvider {
-  return obj?.provider === 'claude_agy' ? 'claude_agy' : 'codex';
+  if (obj?.provider === 'gemini_agy') return 'gemini_agy';
+  if (obj?.provider === 'claude_agy') return 'claude_agy';
+  if (obj?.provider === 'claude_cli') return 'claude_cli';
+  return 'codex';
+}
+
+function isAnyClaude(provider?: DispatchProvider | null): boolean {
+  return provider === 'claude_agy' || provider === 'claude_cli';
 }
 
 function providerName(provider?: DispatchProvider | null): string {
-  return provider === 'claude_agy' ? 'Claude' : 'Codex';
+  if (provider === 'gemini_agy') return 'Gemini';
+  if (provider === 'claude_cli') return 'Claude Code';
+  if (provider === 'claude_agy') return 'Claude';
+  return 'Codex';
 }
 
 function providerSubscription(provider?: DispatchProvider | null): string {
-  return provider === 'claude_agy' ? 'Google 订阅' : 'ChatGPT Pro';
+  if (provider === 'gemini_agy') return 'Google 订阅 · Gemini 池';
+  if (provider === 'claude_cli') return '官方 CLI · Claude 订阅';
+  if (provider === 'claude_agy') return 'Google 订阅';
+  return 'ChatGPT Pro';
+}
+
+function enginePillClass(provider?: DispatchProvider | null): string {
+  if (provider === 'gemini_agy') return 'gemini';
+  if (provider === 'claude_cli') return 'claude-cli';
+  if (provider === 'claude_agy') return 'claude';
+  return 'codex';
 }
 
 function providerIcon(provider?: DispatchProvider | null, mini = false): string {
-  if (provider === 'claude_agy') return mini ? ICONS.claudeMini : ICONS.claude;
+  if (provider === 'gemini_agy') return mini ? ICONS.antigravityMini : ICONS.antigravity;
+  if (isAnyClaude(provider)) return mini ? ICONS.claudeMini : ICONS.claude;
   return mini ? ICONS.codexMini : ICONS.codex;
 }
 
@@ -140,6 +216,10 @@ function planLabel(plan?: string | null): string {
   if (!plan) return 'Codex';
   const low = plan.toLowerCase();
   if (low === 'google_subscription') return 'Google 订阅';
+  if (low === 'claude_pro') return 'Claude Pro';
+  if (low === 'claude_max') return 'Claude Max';
+  if (low === 'claude_team') return 'Claude Team';
+  if (low === 'claude_subscription') return 'Claude 订阅';
   if (low === 'prolite') return 'ChatGPT ProLite';
   if (low === 'pro') return 'ChatGPT Pro';
   if (low === 'plus') return 'ChatGPT Plus';
@@ -152,9 +232,13 @@ function quotaSourceLabel(source: QuotaSnapshot['source']): string {
     case 'live_rpc':
     case 'live_cli':
       return '实时校准';
+    case 'live_event':
+      return '实时同步';
     case 'cached_rpc':
     case 'cached_cli':
       return '近期校准';
+    case 'cached_event':
+      return '派单同步';
     case 'rollout_snapshot':
       return '本地快照';
     default:
@@ -258,8 +342,12 @@ export class MonitorView {
   private selectedSessionKey: string | null = null;
   private quota: QuotaSnapshot | null = null;
   private claudeQuota: QuotaSnapshot | null = null;
+  private geminiQuota: QuotaSnapshot | null = null;
+  private claudeCliQuota: QuotaSnapshot | null = null;
   private quotaLoading = false;
   private claudeQuotaLoading = false;
+  private geminiQuotaLoading = false;
+  private claudeCliQuotaLoading = false;
   private viewMode: ViewMode = 'detail';
   private overviewFilter: OverviewFilter = 'all';
   private searchQuery = '';
@@ -454,13 +542,22 @@ export class MonitorView {
           if (this.viewMode !== 'overview') {
             this.setViewMode('overview', true);
           } else if (this.callbacks.onRefreshQuota) {
-            void this.callbacks.onRefreshQuota(this.claudeQuota?.available ? 'all' : undefined);
+            void this.callbacks.onRefreshQuota(
+              this.claudeQuota?.available || this.geminiQuota?.available || this.claudeCliQuota?.available ? 'all' : undefined,
+            );
           }
           break;
         }
         case 'refresh-quota': {
           const prov = target.dataset.provider as DispatchProvider | 'all' | undefined;
-          const isBusy = prov === 'claude_agy' ? this.claudeQuotaLoading : this.quotaLoading;
+          const isBusy =
+            prov === 'claude_agy'
+              ? this.claudeQuotaLoading
+              : prov === 'gemini_agy'
+                ? this.geminiQuotaLoading
+                : prov === 'claude_cli'
+                  ? this.claudeCliQuotaLoading
+                  : this.quotaLoading;
           if (this.callbacks.onRefreshQuota && !isBusy) {
             void this.callbacks.onRefreshQuota(prov);
           }
@@ -657,7 +754,7 @@ export class MonitorView {
         const sepIdx = rawVal.indexOf('::');
         if (sepIdx > 0) {
           const prefix = rawVal.slice(0, sepIdx);
-          if (prefix === 'claude_agy' || prefix === 'codex') {
+          if (prefix === 'claude_agy' || prefix === 'claude_cli' || prefix === 'gemini_agy' || prefix === 'codex') {
             nextProv = prefix;
             nextModel = rawVal.slice(sepIdx + 2);
           }
@@ -665,20 +762,31 @@ export class MonitorView {
         const switchedProv = nextProv !== draft.provider;
         draft.provider = nextProv;
         draft.model = nextModel;
-        if (nextProv === 'claude_agy') {
+        if (nextProv !== 'codex') {
           draft.fast_mode = false;
         }
+        if (nextProv === 'gemini_agy') {
+          draft.sandbox = 'read-only';
+        }
         const pool =
-          nextProv === 'claude_agy'
-            ? (this.listState?.available_models_by_provider?.claude_agy ?? CLAUDE_FALLBACK_MODELS)
-            : (this.listState?.available_models_by_provider?.codex ?? this.listState?.available_models ?? []);
+          nextProv === 'claude_cli'
+            ? (this.listState?.available_models_by_provider?.claude_cli ?? CLAUDE_CLI_FALLBACK_MODELS)
+            : nextProv === 'gemini_agy'
+              ? (this.listState?.available_models_by_provider?.gemini_agy ?? GEMINI_FALLBACK_MODELS)
+              : nextProv === 'claude_agy'
+                ? (this.listState?.available_models_by_provider?.claude_agy ?? CLAUDE_FALLBACK_MODELS)
+                : (this.listState?.available_models_by_provider?.codex ?? this.listState?.available_models ?? []);
         const mMeta = pool.find((m) => m.slug === nextModel);
         const validEfforts =
           mMeta?.efforts?.length
             ? mMeta.efforts
-            : nextProv === 'claude_agy'
-              ? CLAUDE_EFFORTS
-              : DEFAULT_EFFORTS;
+            : nextProv === 'claude_cli'
+              ? CLAUDE_CLI_EFFORTS
+              : nextProv === 'gemini_agy'
+                ? (nextModel === 'gemini-4-carbon' ? GEMINI_CARBON_EFFORTS : GEMINI_EXTENDED_EFFORTS)
+                : nextProv === 'claude_agy'
+                  ? CLAUDE_EFFORTS
+                  : DEFAULT_EFFORTS;
         if (!validEfforts.includes(draft.effort)) {
           draft.effort =
             mMeta?.default_effort && validEfforts.includes(mMeta.default_effort)
@@ -686,8 +794,6 @@ export class MonitorView {
               : validEfforts.includes('high')
                 ? 'high'
                 : validEfforts[0];
-        } else if (switchedProv && nextProv === 'codex' && !validEfforts.includes(draft.effort)) {
-          draft.effort = 'high';
         }
         this.renderMain(false);
       }
@@ -725,7 +831,7 @@ export class MonitorView {
         model: draft.model,
         effort: draft.effort,
         sandbox: draft.sandbox,
-        fast_mode: draft.provider === 'claude_agy' ? false : draft.fast_mode,
+        fast_mode: draft.provider === 'codex' ? draft.fast_mode : false,
         session_key: sessionKey,
       });
     } finally {
@@ -792,6 +898,14 @@ export class MonitorView {
       this.claudeQuota = quota;
       this.renderQuotaMini();
       if (this.viewMode === 'overview') this.renderMain(false);
+    } else if (provider === 'gemini_agy') {
+      this.geminiQuota = quota;
+      this.renderQuotaMini();
+      if (this.viewMode === 'overview') this.renderMain(false);
+    } else if (provider === 'claude_cli') {
+      this.claudeCliQuota = quota;
+      this.renderQuotaMini();
+      if (this.viewMode === 'overview') this.renderMain(false);
     } else {
       this.setQuota(quota);
     }
@@ -805,6 +919,12 @@ export class MonitorView {
   public setProviderQuotaLoading(provider: DispatchProvider, loading: boolean): void {
     if (provider === 'claude_agy') {
       this.claudeQuotaLoading = loading;
+      if (this.viewMode === 'overview') this.renderMain(false);
+    } else if (provider === 'gemini_agy') {
+      this.geminiQuotaLoading = loading;
+      if (this.viewMode === 'overview') this.renderMain(false);
+    } else if (provider === 'claude_cli') {
+      this.claudeCliQuotaLoading = loading;
       if (this.viewMode === 'overview') this.renderMain(false);
     } else {
       this.setQuotaLoading(loading);
@@ -890,6 +1010,12 @@ export class MonitorView {
     if (state.quota_by_provider?.claude_agy !== undefined) {
       this.claudeQuota = state.quota_by_provider.claude_agy ?? null;
     }
+    if (state.quota_by_provider?.gemini_agy !== undefined) {
+      this.geminiQuota = state.quota_by_provider.gemini_agy ?? null;
+    }
+    if (state.quota_by_provider?.claude_cli !== undefined) {
+      this.claudeCliQuota = state.quota_by_provider.claude_cli ?? null;
+    }
     this.renderQuotaMini();
     this.renderSidebar();
     if (this.viewMode === 'overview') {
@@ -908,12 +1034,27 @@ export class MonitorView {
           const prov = providerOf(round);
           const rawEffort = (round.effort as EffortLevel) || 'high';
           const safeEffort =
-            prov === 'claude_agy' && !CLAUDE_EFFORTS.includes(rawEffort) ? 'high' : rawEffort;
+            prov === 'claude_agy' && !CLAUDE_EFFORTS.includes(rawEffort)
+              ? 'high'
+              : prov === 'gemini_agy' &&
+                  !((round.model === 'gemini-4-carbon' ? GEMINI_CARBON_EFFORTS : GEMINI_EXTENDED_EFFORTS).includes(rawEffort))
+                ? 'high'
+                : prov === 'claude_cli' && !CLAUDE_CLI_EFFORTS.includes(rawEffort)
+                  ? 'high'
+                  : rawEffort;
           this.drafts.set(round.dispatch_id, {
             provider: prov,
-            model: round.model || (prov === 'claude_agy' ? 'claude-opus-5-5' : 'gpt-6-astra'),
+            model:
+              round.model ||
+              (prov === 'claude_cli'
+                ? 'claude-fable-5-2'
+                : prov === 'gemini_agy'
+                  ? 'gemini-4-carbon'
+                  : prov === 'claude_agy'
+                    ? 'claude-opus-5-5'
+                    : 'gpt-6-astra'),
             effort: safeEffort,
-            sandbox: round.sandbox === 'workspace-write' ? 'workspace-write' : 'read-only',
+            sandbox: prov === 'gemini_agy' ? 'read-only' : round.sandbox === 'workspace-write' ? 'workspace-write' : 'read-only',
             fast_mode: prov === 'codex' && Boolean(round.fast_mode),
             showReject: false,
             rejectReason: '',
@@ -932,9 +1073,15 @@ export class MonitorView {
     const win = q?.primary || q?.secondary;
     const cq = this.claudeQuota;
     const cwin = cq?.secondary || cq?.primary;
+    const gq = this.geminiQuota;
+    const gwin = gq?.secondary || gq?.primary;
+    const cliq = this.claudeCliQuota;
+    const cliwin = cliq?.primary || cliq?.secondary;
     const hasCodex = Boolean(q && q.available && win);
     const hasClaude = Boolean(cq && cq.available && cwin);
-    if (!hasCodex && !hasClaude) {
+    const hasGemini = Boolean(gq && gq.available && gwin);
+    const hasClaudeCli = Boolean(cliq && cliq.available && cliwin);
+    if (!hasCodex && !hasClaude && !hasGemini && !hasClaudeCli) {
       this.quotaMiniBtnEl.hidden = true;
       return;
     }
@@ -948,6 +1095,14 @@ export class MonitorView {
       tips.push(`${planLabel(q.plan_type)} · ${win.label} 剩余 ${rem}%（${resetText || src}）`);
       parts.push(`<span class="cm-quota-mini-dot ${tone}"></span><span>Codex 剩余 ${rem}%</span>`);
     }
+    if (hasGemini && gq && gwin) {
+      const rem = Math.max(0, Math.min(100, Math.round(gwin.remaining_percent)));
+      const tone = quotaTone(rem);
+      const resetText = formatResetCountdown(gwin.resets_at, gwin.reset_expired, gwin.reset_state);
+      tips.push(`Google 订阅 Gemini 池 · ${gwin.label} 剩余 ${rem}%（${resetText || quotaSourceLabel(gq.source)}）`);
+      if (parts.length > 0) parts.push(`<span class="cm-quota-mini-sep">|</span>`);
+      parts.push(`<span class="cm-quota-mini-dot ${tone}"></span><span>Gemini ${rem}%</span>`);
+    }
     if (hasClaude && cq && cwin) {
       const rem = Math.max(0, Math.min(100, Math.round(cwin.remaining_percent)));
       const tone = quotaTone(rem);
@@ -955,6 +1110,14 @@ export class MonitorView {
       tips.push(`Google 订阅 Claude · ${cwin.label} 剩余 ${rem}%（${resetText || quotaSourceLabel(cq.source)}）`);
       if (parts.length > 0) parts.push(`<span class="cm-quota-mini-sep">|</span>`);
       parts.push(`<span class="cm-quota-mini-dot ${tone}"></span><span>Claude ${rem}%</span>`);
+    }
+    if (hasClaudeCli && cliq && cliwin) {
+      const rem = Math.max(0, Math.min(100, Math.round(cliwin.remaining_percent)));
+      const tone = quotaTone(rem);
+      const resetText = formatResetCountdown(cliwin.resets_at, cliwin.reset_expired, cliwin.reset_state);
+      tips.push(`${planLabel(cliq.plan_type)} 官方 CLI · ${cliwin.label} 剩余 ${rem}%（${resetText || quotaSourceLabel(cliq.source)}）`);
+      if (parts.length > 0) parts.push(`<span class="cm-quota-mini-sep">|</span>`);
+      parts.push(`<span class="cm-quota-mini-dot ${tone}"></span><span>CLI ${rem}%</span>`);
     }
     this.quotaMiniBtnEl.hidden = false;
     this.quotaMiniBtnEl.title = tips.join(' | ');
@@ -1244,6 +1407,112 @@ export class MonitorView {
          ${claudeEstimateHtml}`
       : '';
 
+    const claudeCliQ = this.claudeCliQuota ?? st?.quota_by_provider?.claude_cli ?? null;
+    const claudeCliProviderMeta = st?.providers?.find((p) => p.id === 'claude_cli');
+    const hasClaudeCliSessions = allSessionsForQuota.some((s) => providerOf(s) === 'claude_cli');
+    const showClaudeCliQuota = Boolean(
+      claudeCliQ?.available || hasClaudeCliSessions || claudeCliProviderMeta?.available,
+    );
+    const claudeCliWindows: QuotaWindow[] = [];
+    if (claudeCliQ?.primary) claudeCliWindows.push(claudeCliQ.primary);
+    if (claudeCliQ?.secondary) claudeCliWindows.push(claudeCliQ.secondary);
+    const claudeCliUpdatedClock = formatClockTime(claudeCliQ?.captured_at);
+    const claudeCliUsageSummary = st?.usage_summary_by_provider?.claude_cli;
+    const claudeCliWinUsage = claudeCliUsageSummary?.current_window;
+    const claudeCliEst = claudeCliUsageSummary?.estimate;
+    const claudeCliEstimateHtml = claudeCliEst
+      ? `<div class="cm-quota-estimate">
+          <div class="cm-quota-est-main">
+            <span>按本周期均值粗估：剩余 <strong>${Math.round(claudeCliEst.basis_remaining_percent)}%</strong> ≈ <strong>约 ${formatTokens(claudeCliEst.estimated_remaining_total_tokens)}</strong> 总 Token</span>
+            <span class="cm-quota-est-sub">（约 ${formatTokens(claudeCliEst.estimated_remaining_output_tokens)} 输出 · 约 ${claudeCliEst.estimated_remaining_runs} 次同类派单）</span>
+          </div>
+          <div class="cm-quota-est-note">${escapeHtml(claudeCliEst.caveat)}</div>
+        </div>`
+      : claudeCliWinUsage
+        ? `<div class="cm-quota-estimate">
+            <div class="cm-quota-est-main">
+              <span>本周期官方 Claude CLI 派单已消耗 <strong>${formatTokens(claudeCliWinUsage.total_tokens)}</strong> Token（缓存命中 ${Math.round(claudeCliWinUsage.cache_hit_rate)}% · 输出 ${formatTokens(claudeCliWinUsage.output_tokens)}）</span>
+            </div>
+          </div>`
+        : '';
+
+    const claudeCliQuotaBlock = showClaudeCliQuota
+      ? `<div class="cm-quota-divider"></div>
+         <div class="cm-quota-sub-head">
+           <div class="cm-quota-title-row">
+             ${ICONS.claudeMini}
+             <span class="cm-quota-title">Claude Code 剩余额度</span>
+             <span class="cm-engine-pill claude-cli">${escapeHtml(planLabel(claudeCliQ?.plan_type || 'claude_subscription'))} · 官方 CLI</span>
+           </div>
+           <div class="cm-quota-meta-row">
+             <span>${claudeCliQ ? escapeHtml(quotaSourceLabel(claudeCliQ.source)) : '未同步'}${claudeCliUpdatedClock ? ` · ${escapeHtml(claudeCliUpdatedClock)}` : ''}${claudeCliQ?.stale && claudeCliQ?.available ? ' · 待同步' : ''}</span>
+             <button type="button" class="cm-btn cm-btn-ghost ${this.claudeCliQuotaLoading ? 'spinning' : ''}"
+               data-action="refresh-quota" data-provider="claude_cli" ${this.claudeCliQuotaLoading ? 'disabled' : ''}>
+               ${ICONS.refresh}<span>${this.claudeCliQuotaLoading ? '校验中...' : '校验官方 CLI'}</span>
+             </button>
+           </div>
+         </div>
+         ${
+           claudeCliQ && claudeCliQ.available && claudeCliWindows.length > 0
+             ? `<div class="cm-quota-windows">${claudeCliWindows.map((w) => this.renderQuotaWindow(w)).join('')}</div>`
+             : `<div class="cm-approval-context">${escapeHtml(claudeCliQ?.error || claudeCliQ?.note || '执行一次官方 Claude Code 派单后将自动同步 5 小时/周限额（免额外 Token）。')}</div>`
+         }
+         ${claudeCliEstimateHtml}`
+      : '';
+
+    const geminiQ = this.geminiQuota ?? st?.quota_by_provider?.gemini_agy ?? null;
+    const geminiProviderMeta = st?.providers?.find((p) => p.id === 'gemini_agy');
+    const hasGeminiSessions = allSessionsForQuota.some((s) => providerOf(s) === 'gemini_agy');
+    const showGeminiQuota = Boolean(
+      geminiQ?.available || hasGeminiSessions || geminiProviderMeta?.available,
+    );
+    const geminiWindows: QuotaWindow[] = [];
+    if (geminiQ?.primary) geminiWindows.push(geminiQ.primary);
+    if (geminiQ?.secondary) geminiWindows.push(geminiQ.secondary);
+    const geminiUpdatedClock = formatClockTime(geminiQ?.captured_at);
+    const geminiUsageSummary = st?.usage_summary_by_provider?.gemini_agy;
+    const geminiWinUsage = geminiUsageSummary?.current_window;
+    const geminiEst = geminiUsageSummary?.estimate;
+    const geminiEstimateHtml = geminiEst
+      ? `<div class="cm-quota-estimate">
+          <div class="cm-quota-est-main">
+            <span>按本周期均值粗估：剩余 <strong>${Math.round(geminiEst.basis_remaining_percent)}%</strong> ≈ <strong>约 ${formatTokens(geminiEst.estimated_remaining_total_tokens)}</strong> 总 Token</span>
+            <span class="cm-quota-est-sub">（约 ${formatTokens(geminiEst.estimated_remaining_output_tokens)} 输出 · 约 ${geminiEst.estimated_remaining_runs} 次同类派单）</span>
+          </div>
+          <div class="cm-quota-est-note">${escapeHtml(geminiEst.caveat)}</div>
+        </div>`
+      : geminiWinUsage
+        ? `<div class="cm-quota-estimate">
+            <div class="cm-quota-est-main">
+              <span>本周期 Gemini 派单已消耗 <strong>${formatTokens(geminiWinUsage.total_tokens)}</strong> Token（缓存命中 ${Math.round(geminiWinUsage.cache_hit_rate)}% · 输出 ${formatTokens(geminiWinUsage.output_tokens)}）</span>
+            </div>
+          </div>`
+        : '';
+
+    const geminiQuotaBlock = showGeminiQuota
+      ? `<div class="cm-quota-divider"></div>
+         <div class="cm-quota-sub-head">
+           <div class="cm-quota-title-row">
+             ${ICONS.antigravityMini}
+             <span class="cm-quota-title">Gemini 剩余额度</span>
+             <span class="cm-engine-pill gemini">Google 订阅 · 共享主对话池</span>
+           </div>
+           <div class="cm-quota-meta-row">
+             <span>${geminiQ ? escapeHtml(quotaSourceLabel(geminiQ.source)) : '未校准'}${geminiUpdatedClock ? ` · ${escapeHtml(geminiUpdatedClock)}` : ''}${geminiQ?.stale ? ' · 待刷新' : ''}</span>
+             <button type="button" class="cm-btn cm-btn-ghost ${this.geminiQuotaLoading ? 'spinning' : ''}"
+               data-action="refresh-quota" data-provider="gemini_agy" ${this.geminiQuotaLoading ? 'disabled' : ''}>
+               ${ICONS.refresh}<span>${this.geminiQuotaLoading ? '校准中...' : '刷新 Gemini'}</span>
+             </button>
+           </div>
+         </div>
+         ${
+           geminiQ && geminiQ.available && geminiWindows.length > 0
+             ? `<div class="cm-quota-windows">${geminiWindows.map((w) => this.renderQuotaWindow(w)).join('')}</div>`
+             : `<div class="cm-approval-context">${escapeHtml(geminiQ?.error || '点击右侧「刷新 Gemini」可免 Token 获取 Google 订阅 Gemini 池剩余额度（Carbon / Hydrogen 共用）。')}</div>`
+         }
+         ${geminiEstimateHtml}`
+      : '';
+
     const quotaCardHtml = `
       <section class="cm-quota-card" aria-label="Codex 剩余额度">
         <div class="cm-quota-card-head">
@@ -1267,7 +1536,9 @@ export class MonitorView {
             : `<div class="cm-approval-context">${escapeHtml(q?.error || '尚未读取到本地额度快照，点击右上角「刷新额度」可免 Token 实时校准。')}</div>`
         }
         ${estimateHtml}
+        ${geminiQuotaBlock}
         ${claudeQuotaBlock}
+        ${claudeCliQuotaBlock}
       </section>
     `;
 
@@ -1346,7 +1617,9 @@ export class MonitorView {
 
     const projectTotalTokens = (p: MonitorListState['projects'][number]): number =>
       (p.usage_by_provider?.codex?.total_tokens ?? p.usage?.total_tokens ?? 0) +
-      (p.usage_by_provider?.claude_agy?.total_tokens ?? 0);
+      (p.usage_by_provider?.claude_agy?.total_tokens ?? 0) +
+      (p.usage_by_provider?.gemini_agy?.total_tokens ?? 0) +
+      (p.usage_by_provider?.claude_cli?.total_tokens ?? 0);
 
     const projectsWithUsage = (st?.projects || [])
       .filter((p) => projectTotalTokens(p) > 0)
@@ -1354,6 +1627,8 @@ export class MonitorView {
     const totalAllTokens = projectsWithUsage.reduce((acc, p) => acc + projectTotalTokens(p), 0);
     const allTime = usageSummary?.all_time;
     const claudeAllTime = claudeUsageSummary?.all_time;
+    const geminiAllTime = geminiUsageSummary?.all_time;
+    const claudeCliAllTime = claudeCliUsageSummary?.all_time;
 
     const projectUsageCardHtml =
       projectsWithUsage.length > 0
@@ -1367,8 +1642,14 @@ export class MonitorView {
                 allTime
                   ? `Codex ${formatTokens(allTime.total_tokens)}（缓存 ${Math.round(allTime.cache_hit_rate)}% · 输出 ${formatTokens(allTime.output_tokens)}）`
                   : '',
+                geminiAllTime
+                  ? `Gemini ${formatTokens(geminiAllTime.total_tokens)}（缓存 ${Math.round(geminiAllTime.cache_hit_rate)}% · 输出 ${formatTokens(geminiAllTime.output_tokens)}）`
+                  : '',
                 claudeAllTime
                   ? `Claude ${formatTokens(claudeAllTime.total_tokens)}（缓存 ${Math.round(claudeAllTime.cache_hit_rate)}% · 输出 ${formatTokens(claudeAllTime.output_tokens)}）`
+                  : '',
+                claudeCliAllTime
+                  ? `官方 CLI ${formatTokens(claudeCliAllTime.total_tokens)}（缓存 ${Math.round(claudeCliAllTime.cache_hit_rate)}% · 输出 ${formatTokens(claudeCliAllTime.output_tokens)}）`
                   : '',
               ]
                 .filter(Boolean)
@@ -1379,15 +1660,23 @@ export class MonitorView {
                 .map((p) => {
                   const cu = p.usage_by_provider?.codex ?? p.usage ?? null;
                   const au = p.usage_by_provider?.claude_agy ?? null;
+                  const gu = p.usage_by_provider?.gemini_agy ?? null;
+                  const cliu = p.usage_by_provider?.claude_cli ?? null;
                   const combinedTokens = projectTotalTokens(p);
-                  const totalRounds = (cu?.round_count ?? 0) + (au?.round_count ?? 0);
+                  const totalRounds = (cu?.round_count ?? 0) + (au?.round_count ?? 0) + (gu?.round_count ?? 0) + (cliu?.round_count ?? 0);
                   const share = totalAllTokens > 0 ? Math.max(4, Math.round((combinedTokens / totalAllTokens) * 100)) : 0;
                   const detailParts: string[] = [];
                   if (cu && cu.total_tokens > 0) {
                     detailParts.push(`Codex ${formatTokens(cu.total_tokens)}（缓存 ${Math.round(cu.cache_hit_rate)}%）`);
                   }
+                  if (gu && gu.total_tokens > 0) {
+                    detailParts.push(`Gemini ${formatTokens(gu.total_tokens)}（缓存 ${Math.round(gu.cache_hit_rate)}%）`);
+                  }
                   if (au && au.total_tokens > 0) {
                     detailParts.push(`Claude ${formatTokens(au.total_tokens)}（缓存 ${Math.round(au.cache_hit_rate)}%）`);
+                  }
+                  if (cliu && cliu.total_tokens > 0) {
+                    detailParts.push(`官方 CLI ${formatTokens(cliu.total_tokens)}（缓存 ${Math.round(cliu.cache_hit_rate)}%）`);
                   }
                   return `
                     <div class="cm-project-usage-row">
@@ -1470,7 +1759,15 @@ export class MonitorView {
 
         <div class="cm-task-foot">
           <div class="cm-task-meta">
-            ${providerOf(s) === 'claude_agy' ? `<span class="cm-engine-pill claude">${ICONS.claudeMini}<span>Claude</span></span>` : ''}
+            ${
+              providerOf(s) === 'gemini_agy'
+                ? `<span class="cm-engine-pill gemini">${ICONS.antigravityMini}<span>Gemini</span></span>`
+                : providerOf(s) === 'claude_cli'
+                  ? `<span class="cm-engine-pill claude-cli">${ICONS.claudeMini}<span>Claude Code</span></span>`
+                  : providerOf(s) === 'claude_agy'
+                    ? `<span class="cm-engine-pill claude">${ICONS.claudeMini}<span>Claude</span></span>`
+                    : ''
+            }
             <span>${escapeHtml(s.model)} · ${escapeHtml(s.effort)}</span>
             <span class="cm-sandbox-pill ${s.sandbox === 'workspace-write' ? 'workspace-write' : 'read-only'}">${escapeHtml(sandboxLabel(s.sandbox))}</span>
             ${stats.length ? `<span>· ${escapeHtml(stats.join(' · '))}</span>` : ''}
@@ -1562,16 +1859,41 @@ export class MonitorView {
       `;
     }
     const prov = providerOf(o);
-    const isClaude = prov === 'claude_agy';
     const targetName = providerName(prov);
     const busy = this.offerStatus === 'busy';
     const done = this.offerStatus === 'accepted' || this.offerStatus === 'dismissed';
+    const needsHuman = o.surface === 'human_review' || o.independent_reviewer_available === false;
+    if (needsHuman) {
+      const isDeepDive = o.task_tier === 'carbon_deep_dive';
+      const kickerText = isDeepDive
+        ? `⚠ 建议留主对话 · ${escapeHtml(o.task_tier_label || o.task_tier)}`
+        : `⚠ 需人工复核 · ${escapeHtml(o.task_tier_label || o.task_tier)}`;
+      const pillText = isDeepDive ? 'Gemini 与外部池均已达保护线' : '无可用独立异族引擎';
+      const badgeText = isDeepDive ? '建议留在主对话 Neon 处理' : '已阻止同族自审';
+      return `
+        <article class="cm-offer-bar is-done" data-provider="human_review">
+          <div class="cm-offer-top">
+            <div class="cm-offer-title-group">
+              <span class="cm-offer-kicker">${kickerText}</span>
+              <span class="cm-engine-pill claude">${pillText}</span>
+            </div>
+            <div class="cm-offer-btns">
+              <span class="cm-offer-state is-dismissed">${ICONS.shieldWarn}<span>${badgeText}</span></span>
+            </div>
+          </div>
+          <div class="cm-offer-summary">${escapeHtml(o.summary)}</div>
+          <div class="cm-offer-foot">
+            <span class="cm-offer-reason">${escapeHtml(o.advisory || o.routing_reason)}${o.quota_summary ? ` · ${escapeHtml(o.quota_summary)}` : ''}</span>
+          </div>
+        </article>
+      `;
+    }
     return `
       <article class="cm-offer-bar ${done ? 'is-done' : ''}" data-provider="${escapeHtml(prov)}">
         <div class="cm-offer-top">
           <div class="cm-offer-title-group">
             <span class="cm-offer-kicker">✦ 派单建议 · ${escapeHtml(o.task_tier_label || o.task_tier)}</span>
-            <span class="cm-engine-pill ${isClaude ? 'claude' : 'codex'}">${providerIcon(prov, true)}<span>${escapeHtml(targetName)} · ${escapeHtml(o.model)} (${escapeHtml(o.effort)}) · ${providerSubscription(prov)}</span></span>
+            <span class="cm-engine-pill ${enginePillClass(prov)}">${providerIcon(prov, true)}<span>${escapeHtml(targetName)} · ${escapeHtml(o.model)} (${escapeHtml(o.effort)}) · ${providerSubscription(prov)}</span></span>
           </div>
           <div class="cm-offer-btns">
             ${
@@ -1773,24 +2095,48 @@ export class MonitorView {
 
   private renderPendingApprovalRound(round: DispatchRound): string {
     const origProv = providerOf(round);
-    const origIsClaude = origProv === 'claude_agy';
     const draft = this.drafts.get(round.dispatch_id) ?? {
       provider: origProv,
-      model: round.model || (origIsClaude ? 'claude-opus-5-5' : 'gpt-6-astra'),
+      model:
+        round.model ||
+        (origProv === 'claude_cli'
+          ? 'claude-fable-5-2'
+          : origProv === 'gemini_agy'
+            ? 'gemini-4-carbon'
+            : origProv === 'claude_agy'
+              ? 'claude-opus-5-5'
+              : 'gpt-6-astra'),
       effort: ((round.effort as EffortLevel) || 'high'),
-      sandbox: round.sandbox === 'workspace-write' ? 'workspace-write' : 'read-only',
-      fast_mode: !origIsClaude && Boolean(round.fast_mode),
+      sandbox: origProv === 'gemini_agy' ? 'read-only' : round.sandbox === 'workspace-write' ? 'workspace-write' : 'read-only',
+      fast_mode: origProv === 'codex' && Boolean(round.fast_mode),
       showReject: false,
       rejectReason: '',
     };
     const prov = draft.provider;
-    const isClaude = prov === 'claude_agy';
+    const isClaudeAgy = prov === 'claude_agy';
+    const isGeminiAgy = prov === 'gemini_agy';
+    const isClaudeCli = prov === 'claude_cli';
+    const isNonCodex = prov !== 'codex';
     const targetName = providerName(prov);
     const switchedProv = prov !== origProv;
     const busy = this.busyDispatches.has(round.dispatch_id);
     const claudeModels: ModelOption[] = this.listState?.available_models_by_provider?.claude_agy?.length
       ? this.listState.available_models_by_provider.claude_agy
       : CLAUDE_FALLBACK_MODELS;
+    const geminiModelsFromState = this.listState?.available_models_by_provider?.gemini_agy;
+    const geminiProviderMeta = this.listState?.providers?.find((p) => p.id === 'gemini_agy');
+    const geminiEnabled = geminiProviderMeta ? geminiProviderMeta.available : true;
+    const showGeminiGroup = Boolean((geminiEnabled && geminiModelsFromState?.length) || isGeminiAgy);
+    const geminiModels: ModelOption[] = geminiModelsFromState?.length
+      ? geminiModelsFromState
+      : GEMINI_FALLBACK_MODELS;
+    const claudeCliModelsFromState = this.listState?.available_models_by_provider?.claude_cli;
+    const claudeCliProviderMeta = this.listState?.providers?.find((p) => p.id === 'claude_cli');
+    const claudeCliEnabled = claudeCliProviderMeta ? claudeCliProviderMeta.available : true;
+    const showClaudeCliGroup = Boolean((claudeCliEnabled && claudeCliModelsFromState?.length) || isClaudeCli);
+    const claudeCliModels: ModelOption[] = claudeCliModelsFromState?.length
+      ? claudeCliModelsFromState
+      : CLAUDE_CLI_FALLBACK_MODELS;
     const codexModels: ModelOption[] = this.listState?.available_models_by_provider?.codex?.length
       ? this.listState.available_models_by_provider.codex
       : this.listState?.available_models?.length
@@ -1801,9 +2147,21 @@ export class MonitorView {
             { slug: 'gpt-6-astra', display_name: 'GPT-6-Astra', description: '', efforts: DEFAULT_EFFORTS, provider: 'codex' },
             { slug: 'gpt-6-luna', display_name: 'GPT-6-Luna', description: '', efforts: DEFAULT_EFFORTS, provider: 'codex' },
           ];
-    const activePool = isClaude ? claudeModels : codexModels;
+    const activePool = isClaudeCli ? claudeCliModels : isGeminiAgy ? geminiModels : isClaudeAgy ? claudeModels : codexModels;
     const currentKey = `${prov}::${draft.model}`;
     const hasDraftModel = activePool.some((m) => m.slug === draft.model);
+    const geminiOptionsHtml = geminiModels
+      .map((m) => {
+        const val = `gemini_agy::${m.slug}`;
+        return `<option value="${escapeHtml(val)}" ${val === currentKey ? 'selected' : ''}>${escapeHtml(`${m.display_name} (${m.slug})`)}</option>`;
+      })
+      .join('');
+    const claudeCliOptionsHtml = claudeCliModels
+      .map((m) => {
+        const val = `claude_cli::${m.slug}`;
+        return `<option value="${escapeHtml(val)}" ${val === currentKey ? 'selected' : ''}>${escapeHtml(`${m.display_name} (${m.slug})`)}</option>`;
+      })
+      .join('');
     const claudeOptionsHtml = claudeModels
       .map((m) => {
         const val = `claude_agy::${m.slug}`;
@@ -1820,14 +2178,28 @@ export class MonitorView {
       ...(!hasDraftModel
         ? [`<option value="${escapeHtml(currentKey)}" selected>${escapeHtml(draft.model)}</option>`]
         : []),
+      ...(showGeminiGroup
+        ? [`<optgroup label="Google 订阅 · Gemini (Carbon/Hydrogen/Neon · 只读)">${geminiOptionsHtml}</optgroup>`]
+        : []),
+      ...(showClaudeCliGroup
+        ? [`<optgroup label="Claude 订阅 · 官方 CLI (Fable/Opus/Sonnet)">${claudeCliOptionsHtml}</optgroup>`]
+        : []),
       `<optgroup label="Google 订阅 · Claude">${claudeOptionsHtml}</optgroup>`,
       `<optgroup label="ChatGPT Pro · Codex (GPT-6)">${codexOptionsHtml}</optgroup>`,
     ].join('');
 
     const activeModelMeta = activePool.find((m) => m.slug === draft.model);
-    const supported = isClaude
-      ? (activeModelMeta?.efforts?.length ? activeModelMeta.efforts : CLAUDE_EFFORTS)
-      : (activeModelMeta?.efforts?.length ? activeModelMeta.efforts : DEFAULT_EFFORTS);
+    const supported = isClaudeCli
+      ? (activeModelMeta?.efforts?.length ? activeModelMeta.efforts : CLAUDE_CLI_EFFORTS)
+      : isGeminiAgy
+        ? (activeModelMeta?.efforts?.length
+            ? activeModelMeta.efforts
+            : draft.model === 'gemini-4-carbon'
+              ? GEMINI_CARBON_EFFORTS
+              : GEMINI_EXTENDED_EFFORTS)
+        : isClaudeAgy
+          ? (activeModelMeta?.efforts?.length ? activeModelMeta.efforts : CLAUDE_EFFORTS)
+          : (activeModelMeta?.efforts?.length ? activeModelMeta.efforts : DEFAULT_EFFORTS);
     const effortChoices = supported.includes(draft.effort) ? supported : [draft.effort, ...supported];
     const effortOptionsHtml = effortChoices
       .map(
@@ -1849,13 +2221,13 @@ export class MonitorView {
       )
       .join('');
 
-    const sandboxPillText = isClaude
+    const sandboxPillText = isNonCodex
       ? isWrite
-        ? 'workspace-write（允许改文件 · 禁命令/外网）'
-        : 'read-only（安全只读 · 禁写/命令/外网）'
+        ? 'workspace-write（可改文件 · 沙箱内可跑单测/构建 · 保护 .git · 禁外网/MCP）'
+        : 'read-only（安全只读 · 沙箱内可跑只读/测试 · 禁写/外网/MCP）'
       : isWrite
-        ? 'workspace-write（允许改文件）'
-        : 'read-only（安全只读）';
+        ? 'workspace-write（可改文件 · 沙箱内可跑单测/构建）'
+        : 'read-only（安全只读 · 沙箱内可跑只读/测试）';
 
     return `
       <div class="cm-round">
@@ -1866,7 +2238,7 @@ export class MonitorView {
               <span>等待你审批 · 第 ${round.round_number} 轮派单</span>
             </span>
             <div class="cm-approval-head-meta">
-              <span class="cm-engine-pill ${isClaude ? 'claude' : 'codex'}">${providerIcon(prov, true)}<span>${targetName} · ${providerSubscription(prov)}</span></span>
+              <span class="cm-engine-pill ${enginePillClass(prov)}">${providerIcon(prov, true)}<span>${targetName} · ${providerSubscription(prov)}</span></span>
               <span>·</span>
               <span>${escapeHtml(formatShortTime(round.created_at))}</span>
               <span>·</span>
@@ -1884,7 +2256,7 @@ export class MonitorView {
                 ${isWrite ? ICONS.shieldWarn : ICONS.shieldLock}
                 <span>${sandboxPillText}</span>
               </span>
-              ${!isClaude && draft.fast_mode ? `<span class="cm-fast-pill">${ICONS.bolt}<span>Fast Mode</span></span>` : ''}
+              ${!isNonCodex && draft.fast_mode ? `<span class="cm-fast-pill">${ICONS.bolt}<span>Fast Mode</span></span>` : ''}
               <span class="cm-chip cm-chip-mono" title="${escapeHtml(round.work_dir)}">
                 ${ICONS.folder}<span>${escapeHtml(round.work_dir)}</span>
               </span>
@@ -1899,7 +2271,7 @@ export class MonitorView {
 
             <div class="cm-approval-controls">
               <label class="cm-control-field">
-                <span class="cm-control-label">执行模型（GPT / Claude）</span>
+                <span class="cm-control-label">执行模型（GPT / Claude / Gemini）</span>
                 <select class="cm-select" data-draft-id="${escapeHtml(round.dispatch_id)}" data-draft-field="model" ${busy ? 'disabled' : ''}>
                   ${modelOptionsHtml}
                 </select>
@@ -1914,11 +2286,15 @@ export class MonitorView {
                 <span class="cm-control-label">沙箱权限</span>
                 <select class="cm-select" data-draft-id="${escapeHtml(round.dispatch_id)}" data-draft-field="sandbox" ${busy ? 'disabled' : ''}>
                   <option value="read-only" ${!isWrite ? 'selected' : ''}>只读 (read-only)</option>
-                  <option value="workspace-write" ${isWrite ? 'selected' : ''}>可写 (workspace-write)</option>
+                  ${
+                    isGeminiAgy
+                      ? `<option value="workspace-write" disabled>可写（Phase 2 隔离就绪后开放）</option>`
+                      : `<option value="workspace-write" ${isWrite ? 'selected' : ''}>可写 (workspace-write)</option>`
+                  }
                 </select>
               </label>
               ${
-                !isClaude
+                !isNonCodex
                   ? `<label class="cm-control-field">
                       <span class="cm-control-label">速度通道</span>
                       <select class="cm-select" data-draft-id="${escapeHtml(round.dispatch_id)}" data-draft-field="fastMode" ${busy ? 'disabled' : ''}>
@@ -1938,7 +2314,7 @@ export class MonitorView {
 
             ${
               isWrite
-                ? `<div class="cm-write-warning"><span class="cm-write-warning-icon">${ICONS.shieldWarn}</span><span>注意：当前已选择 <strong>workspace-write</strong>，批准后 ${targetName} 将被允许修改该工作目录内的文件${isClaude ? '（终端命令、外网与 MCP 仍保持硬禁用）' : ''}。</span></div>`
+                ? `<div class="cm-write-warning"><span class="cm-write-warning-icon">${ICONS.shieldWarn}</span><span>注意：当前已选择 <strong>workspace-write</strong>，批准后 ${targetName} 将被允许修改该工作目录内的文件${isNonCodex ? '（终端命令、外网与 MCP 仍保持硬禁用）' : ''}。</span></div>`
                 : ''
             }
 
@@ -1994,7 +2370,7 @@ export class MonitorView {
 
   private renderDispatchedRound(round: DispatchRound): string {
     const prov = providerOf(round);
-    const isClaude = prov === 'claude_agy';
+    const isNonCodex = prov !== 'codex';
     const targetName = providerName(prov);
     const execExpanded = this.expandedExecs.has(round.dispatch_id);
     const busy = this.busyDispatches.has(round.dispatch_id);
@@ -2082,8 +2458,16 @@ export class MonitorView {
               ${providerIcon(prov)}
               <span>${targetName}</span>
               <span class="cm-codex-sub">${escapeHtml(round.model)} · ${escapeHtml(round.effort)}</span>
-              ${!isClaude && round.fast_mode ? `<span class="cm-fast-pill">${ICONS.bolt}<span>Fast</span></span>` : ''}
-              ${isClaude ? `<span class="cm-engine-pill claude">Google 订阅</span>` : ''}
+              ${!isNonCodex && round.fast_mode ? `<span class="cm-fast-pill">${ICONS.bolt}<span>Fast</span></span>` : ''}
+              ${
+                prov === 'gemini_agy'
+                  ? `<span class="cm-engine-pill gemini">Google 订阅 · Gemini</span>`
+                  : prov === 'claude_cli'
+                    ? `<span class="cm-engine-pill claude-cli">官方 CLI</span>`
+                    : prov === 'claude_agy'
+                      ? `<span class="cm-engine-pill claude">Google 订阅</span>`
+                      : ''
+              }
               <span class="cm-sandbox-pill ${round.sandbox === 'workspace-write' ? 'workspace-write' : 'read-only'}">
                 ${escapeHtml(sandboxLabel(round.sandbox))}
               </span>

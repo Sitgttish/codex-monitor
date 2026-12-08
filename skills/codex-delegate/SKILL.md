@@ -35,9 +35,14 @@ description: >-
      - `source_conversation`：简短对话标签，方便在全局总览里区分不同对话的进度
      - `prompt`：完整、高密度的技术指令（见规则 2）
      - `work_dir`：目标项目根目录的绝对路径
-     - `provider`（可选，默认 `"codex"`）：
-       - `"codex"`：派给本机 OpenAI Codex（ChatGPT Pro，支持 `gpt-6.2-astra` / `gpt-6.2-sol` 等、`effort: low..ultra`、可选 `fast_mode`）
-       - `"claude_agy"`：派给 Google 订阅里的 Claude 模型（通过本机 `agy` CLI，需显式传 `model: "claude-opus-5-5"` 或 `"claude-sonnet-5-5"`、`effort: "low" | "medium" | "high"`、`fast_mode: false`；`read-only` 硬禁写/命令/外网/MCP，`workspace-write` 允许直接编辑工作区文件但仍禁命令/外网/MCP）
+     - `provider`（可选，支持 `"auto"` 配合 `task_tier` 自动选型，或显式指定）：
+       - `"codex"`：本机 OpenAI Codex（ChatGPT Pro，`gpt-6.2-astra` / `gpt-6.2-sol`，`effort: low..ultra`，默认 `fast_mode: false`）
+       - `"claude_cli"`：本机官方 Claude Code CLI（Claude Pro/Max，`claude-fable-5-2` / `claude-opus-5-5` / `claude-sonnet-5-5`，`fast_mode: false`，**发往 Claude 的技术 `prompt` 须纯英文**）
+       - `"claude_agy"`：Google 订阅 Claude 兜底池（通过本机 `agy` CLI，`claude-opus-5-5` / `claude-sonnet-5-5`，`effort: low..high`，`fast_mode: false`，技术 `prompt` 须纯英文）
+       - `"gemini_agy"`：Google 订阅 Gemini（通过本机 `agy` CLI，`gemini-4-carbon` / `gemini-4-hydrogen` / `gemini-4-neon`，**Phase 1 严锁 `read-only`**、`fast_mode: false`，用于 `carbon_deep_dive` 深度只读诊断或非 Gemini 代码的跨家族审查）
+     - `task_tier` / `authored_by`（推荐传入）：
+       - 支持 7 档路由：`carbon_deep_dive`、`routine_audit`、`closure_reaudit`、`critical_review`（兼容 `db_security_schema` / `final_signoff`）、`fullstack_refactor`、`frontend_visual_debug`、`heavy_impl`
+       - 审查档务必传入 `authored_by`（`gemini` / `codex` / `claude` 或逗号集合），系统强制跨家族防自审；先用 `offer_dispatch_prompt` 渲染非阻塞 ✓ / ✕ 条，用户确认后再调用 `propose_codex_dispatch`
      - `model` / `effort` / `sandbox` / `fast_mode`：
        - `sandbox` **默认必须为 `read-only`**；仅当用户明确要求让 Codex 直接修改代码时才选用 `workspace-write`，严禁使用 `danger-full-access`
        - `effort` 常规用 `high`，极复杂推导/审计可选 `xhigh` / `max`

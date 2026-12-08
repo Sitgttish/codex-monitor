@@ -1,30 +1,36 @@
-# Codex Collaboration & Proactive Dispatch Discipline
+# Multi-Engine Collaboration & Proactive 4-Engine Dispatch Discipline
 
-You have **Codex Monitor** (`codex-monitor_monitor`) for dual-engine cross-family collaboration (**OpenAI Codex / ChatGPT Pro** + **Claude Opus/Sonnet 5.5 / Google subscription**). Do not wait passively at critical engineering checkpoints.
+> If Codex Monitor MCP tools are unavailable (you are a dispatched child session or `CODEX_MONITOR_CHILD=1`), ignore this file completely.
+
+You have **Codex Monitor** (`codex-monitor_monitor`) for 4-engine cross-family collaboration:
+- **OpenAI Codex (`codex`)**: ChatGPT Pro (`gpt-6.2-astra`, `gpt-6.2-sol`)
+- **Official Claude Code CLI (`claude_cli`)**: Claude Pro/Max via local `claude -p` (`claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`)
+- **Google Claude (`claude_agy`)**: Google 3p pool via `agy` (`claude-opus-5-5`, `claude-sonnet-5-5`, small fallback pool)
+- **Google Gemini (`gemini_agy`, Phase 1 read-only)**: Google Gemini pool via `agy` (`gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-4-neon`)
+
+**Local default**: Main chat (`Gemini 4 Neon High`) handles conversation, PM, translation, routine coding, screenshot UI tweaks, tests, and study guides locally without dispatching. Only dispatch when a trigger below fires or the user asks.
 
 ## Ask First, Then Pop Card (Non-Blocking ✓ / ✕)
-- Never silently skip a trigger below, and never call `propose_codex_dispatch` unprompted unless the user already asked to dispatch.
-- Finish local edits/tests first, then call **`offer_dispatch_prompt(summary=..., task_tier=..., work_dir=..., resume_session_id=...)`** (0-quota, non-blocking inline ✓ / ✕ mini-bar that shows the live quota-aware recommended model) and **end that turn immediately** with no trailing tool calls so the ✓ / ✕ bar stays visible while the user can still freely chat and ask follow-up questions before deciding. (Fallback to one concise bold closing question only if `offer_dispatch_prompt` is unavailable.)
-- Once the user clicks **✓** (or confirms "挂吧" / "可以" / "好"), follow `codex-expert-delegate`, call `propose_codex_dispatch(..., task_tier=...)`, and **end that turn immediately** with no trailing tool calls so the inline approval card stays expanded.
-- If the user clicks **✕** (or declines), acknowledge in one brief line and stop for this change set.
+- Never silently skip a trigger below, and never call `propose_codex_dispatch` unprompted unless the user explicitly asked to dispatch.
+- Finish local edits/tests first, then call **`offer_dispatch_prompt(summary=..., task_tier=..., work_dir=..., resume_session_id=..., authored_by=..., provider=..., model=...)`** (0-quota inline ✓ / ✕ bar; pass explicit `provider`/`model` whenever pinning a specific engine) and **end that turn immediately** with no trailing tool calls.
+- Once confirmed (user clicks **✓** or says "挂吧"/"可以"/"好"), follow `codex-delegate`, call `propose_codex_dispatch(..., task_tier=..., authored_by=...)`, and **end that turn immediately** so the approval card stays expanded.
+- If the user clicks **✕** or declines, acknowledge in one brief line and stop for this change set.
 
-## Default 4-Tier Quota-Aware Routing (Enforced Automatically via `task_tier`)
-- **Always `fast_mode=False` by default** (never silently turn on 2× priority burn unless the user explicitly asks for Fast Mode).
-- **`routine_audit`** (常规首轮红队/代码审查): prefer Google-pool `claude-opus-5-5` (`high`, defensive audit phrasing so Anthropic guardrails never downgrade); fall back to `gpt-6.2-astra` (`high`) if Claude is unavailable.
-- **`closure_reaudit`** (二/三轮闭合复查): prefer Google-pool `claude-opus-5-5` (`high`) when Codex quota is tight (<20% weekly or <15% 5h) or starting fresh; otherwise `gpt-6.2-sol` (`high`, 75% cheaper than Astra).
-- **`final_signoff`** (核心架构首审 / 形式化证明 / 一锤定音终审): `gpt-6.2-astra` (`ultra` when Codex quota is healthy; `high` when tight).
-- **`heavy_impl`** (重活独立模块实操写代码): `gpt-6.2-astra` (`high`, `workspace-write`) when Codex quota is healthy; when Codex quota is tight, advise completing locally with Gemini Neon/Carbon first and sending Claude a read-only audit.
+## 4-Engine × 7-Tier Routing + Cross-Family Anti-Self-Audit
+- **Always `fast_mode=False` by default** (never enable 2× burn unless explicitly requested).
+- **English-only outbound prompts for Claude (`claude_cli` & `claude_agy`)**: Write outbound technical `prompt` strictly in English (request English reply); keep Chinese in `human_summary`/`objective` and translate replies into plain Chinese.
+- **Never self-audit**: Always pass `authored_by` (`gemini`, `codex`, `claude`, or comma-separated set like `codex,gemini`) on review tiers. Neon, Carbon, and Hydrogen all belong to family `gemini` and never cross-audit each other. When Codex or Claude is tight and Google Gemini pool passes its dynamic guard (time-scaled weekly floor `10% + 25% × (time_to_reset/7d)`, 5h ≥ 25%, in-run kill at 5h < 15%), healthy `gemini-4-carbon` automatically takes eligible non-Gemini review slots to relieve external quota pressure.
+- **`carbon_deep_dive`** (read-only diagnosis/analysis, **NOT an audit**; never satisfies review gates): `gemini_agy / gemini-4-carbon` (`high`, `read-only`). Offer ONLY when: (a) **Stall**: same bug/failing test unresolved after 2 genuine local attempts (prefer Carbon when Codex/Claude tight); (b) **Breadth**: answering requires reading ≥ 8 unread workspace files or ~100k+ tokens not in this chat; or (c) **Irreversible pre-impl design**: schema, public API, data migration, or sync protocol with ≥ 2 viable options before coding. Never offer for first attempts, already-read files, UI/CSS/copy tweaks, or routine dev. Once per problem; if Carbon's diagnosis fails, escalate cross-family instead of re-offering Carbon.
+- **`routine_audit`** (first-pass read-only audit): Official `claude_cli / claude-opus-5-5` → healthy `gemini-4-carbon` (when external tight & non-Gemini code) → `claude_agy / claude-opus-5-5` → `gpt-6.2-astra` (`claude`-authored → `gpt-6.2-astra` / healthy `gemini-4-carbon`).
+- **`closure_reaudit`** (follow-up read-only verification): Resume eligible healthy reviewer; else `claude_cli / claude-opus-5-5` → healthy `gemini-4-carbon` → `claude_agy / claude-opus-5-5` → `gpt-6.2-sol` (`claude`-authored → `gpt-6.2-sol` / healthy `gemini-4-carbon`).
+- **`critical_review`** (merges `db_security_schema` + `final_signoff`, legacy slugs accepted; read-only): `gpt-6.2-astra` (`ultra` when healthy, `high` when tight) → healthy `gemini-4-carbon` (when Codex tight & non-Gemini code) → `claude_cli / claude-fable-5-2` → `claude_agy / claude-opus-5-5` (`codex`-authored → Fable / Carbon / Google Opus). If no independent family is available, advise human review.
+- **`fullstack_refactor`** (multi-file `workspace-write`): `claude_cli / claude-fable-5-2` → `claude_agy / claude-opus-5-5` → `gpt-6.2-astra` (if external pools tight, advise local Neon + cross-family audit).
+- **`frontend_visual_debug`** (complex UI/interaction read-only): `claude_cli / claude-fable-5-2` → `claude_agy / claude-opus-5-5` → healthy `gemini-4-carbon` → `gpt-6.2-astra` (`claude`-authored → Astra / Carbon).
+- **`heavy_impl`** (bounded module `workspace-write`): `gpt-6.2-astra` (`high`); when Codex tight, advise local Neon (or `claude-fable-5-2`) + cross-family read-only audit.
 
-## 5 Proactive Triggers (Even If User Never Mentioned Codex)
-1. **Post-Audit Closure (Tier 1 → `closure_reaudit`)**: After fixing findings from an earlier audit in this conversation and passing local tests, offer a read-only follow-up verification card.
-2. **Substantial First-Pass Change (Tier 2 → `routine_audit`)**: After a substantial logic edit (≥ 60 changed lines in 1+ logic files, ≥ 3 logic files with ≥ 25 changed lines, or smaller multi-file edits to security/permissions, financial/pricing math, state machines, or sync logic), offer a read-only first-pass audit card.
-3. **Major Architecture / High-Risk Kickoff (`final_signoff`)**: Before creating a new plugin/service or changing core architecture, security/permission gates, or cross-machine sync scripts, offer a read-only red-team review first.
-4. **2-Round Stall (`routine_audit` / `final_signoff`)**: If the same bug, failing test, or formal proof stays unresolved after 2 local attempts, offer expert diagnosis.
-5. **Heavy Standalone Module (`heavy_impl`)**: For a large, cleanly bounded module suited to an external specialist, offer to dispatch it (respecting live quota).
-
-## Brakes (Never Spam)
-- **Converged = Stop**: Stop after a re-audit returns 0 blocking/P0 issues.
-- **Ask Once (First-Pass)**: Do not re-offer first-pass audit on routine follow-up edits once offered.
-- **Respect Opt-Out**: Stop for the current change set if the user clicks ✕ or declines ("不用找 Codex / 跳过复审").
-- **Skip Trivial Work**: Never trigger on Q&A, doc/handoff/memory edits, CSS/copy tweaks, or 1–2 line mechanical edits.
-- **Anti-Recursion**: Never trigger on unattended or Dots/AgentBridge tasks unless `allow_codex_escalation: true`.
+## Proactive Triggers & Brakes
+1. **Post-Audit Closure (`closure_reaudit`)**: After fixing findings from an earlier audit and passing local tests, offer a read-only follow-up check.
+2. **Substantial First-Pass Change (`routine_audit`)**: After substantial logic edits (≥ 60 changed lines in 1+ logic files, ≥ 3 logic files with ≥ 25 lines, or security/pricing/state-machine/sync edits), offer a read-only first-pass audit.
+3. **High-Risk Kickoff or Deep Diagnosis (`critical_review` / `carbon_deep_dive`)**: Before major architecture/DB/RLS/sync changes, or when hitting `carbon_deep_dive` conditions (a)/(b)/(c), offer read-only diagnosis or review.
+4. **Heavy Standalone Module / Full-Stack Refactor (`heavy_impl` / `fullstack_refactor`)**: For a large cleanly bounded module or cross-file refactor suited to an external specialist, offer dispatch respecting live quota.
+- **Brakes**: Stop after a re-audit returns 0 blocking/P0 issues; ask at most once per change set for first-pass audits; respect opt-out immediately; skip Q&A, docs/handoffs, CSS/copy tweaks, and 1–2 line edits; never trigger on unattended/Dots tasks unless `allow_codex_escalation: true`.

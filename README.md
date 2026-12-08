@@ -1,10 +1,10 @@
 # Codex Monitor（Antigravity 原生插件）
 
-- **Codex Monitor** 是一款面向 **Antigravity** 的原生插件（MCP App + Skill + Rules + Stop Hook），用于在日常开发中把 **Gemini（Antigravity）**、**OpenAI Codex CLI（GPT-6）** 以及可选的 **Google 订阅 Claude（通过本机 `agy` CLI）** 串成一条可视化、可控额度、零越权的多模型协作流水线：
+- **Codex Monitor（v2.5.0）** 是一款面向 **Antigravity** 的原生插件（MCP App + Skill + Rules + Stop Hook），用于在日常开发中把 **Gemini（Antigravity 主对话）**、**OpenAI Codex CLI（GPT-6）**、**官方 Claude Code CLI（Fable / Opus / Sonnet）**、以及可选的 **Google 订阅 Claude / Gemini（通过本机 `agy` CLI，Phase 1 Gemini 严锁只读）** 串成一条可视化、可控额度、跨家族防自审、零越权的四引擎多模型协作流水线：
 
-- **Gemini 负责**：日常对话沟通、前置读代码与排障、撰写高密度英文技术派单、核验结果并用大白话汇报。
-- **Codex 负责**：高难度推理、代码审计、复杂重构与架构第二意见。
-- **Codex Monitor 负责**：可视化审批卡片、实时进度追踪、0-Token 订阅额度监控，以及架构级防越权保护。
+- **主对话 Gemini 负责**：日常对话沟通、前置读代码与排障、撰写高密度技术派单、核验结果并用大白话汇报。
+- **外部与隔离专家后端负责**：高难度推理、跨家族只读代码审计、深度只读诊断（`carbon_deep_dive`）、复杂重构与架构第二意见。
+- **Codex Monitor 负责**：非阻塞 ✓ / ✕ 派单建议条、可视化审批卡片、实时进度追踪、四引擎 0-Token 订阅额度监控（含动态周底线与运行中急停保护），以及架构级防越权与防自审保护。
 
 ---
 
@@ -15,24 +15,27 @@
    - **右侧辅助栏（`aux_pane`）**：聚焦当前对话的待审批卡片与实时执行流，顶栏可一键切换 `总览 | 详情`。
 2. **人话任务摘要 + 折叠技术指令**
    - 审批卡片顶部置顶展示 2–3 句中文「人话摘要」，不用硬啃长段英文技术 Prompt；完整技术指令收进可展开抽屉，随时核对。
-3. **双引擎审批卡一键微调（Codex + 可选 Claude via `agy`）**
-   - 支持在统一审批卡与监控台中派单给 **OpenAI Codex（ChatGPT Pro）** 或 **Google 订阅 Claude（Opus 5.5 / Sonnet 5.5，通过本机 `agy` CLI 无头调用）**；未安装 `agy` 时自动优雅降级，Codex 功能 100% 正常可用。
-   - Codex 卡片支持切换模型、推理强度（`low`–`ultra`）、沙箱权限（`read-only` / `workspace-write`）与 `⚡ Fast Mode`；Claude 卡片自动锁定 `low / medium / high`、隐藏不适用的 Fast Mode、使用 NDJSON `stdin` 传参，并通过 `--settings` 硬拦截命令/外网/MCP（`read-only` 额外禁写）。
-4. **0-Token 双订阅额度 + 分账 Token / 缓存统计**
-   - 双层 0-Token 额度引擎：Codex 优先毫秒级读取本地 rollout 尾部 `rate_limits` 元数据并支持 `codex app-server` 实时校准；Claude 通过 `agy usage --json` 按需校准并本地缓存，两套订阅的 Token、缓存命中率与剩余次数粗估完全分账、互不串台。
-5. **5 类主动提派单节点 + 双档 Stop Hook 防遗漏守卫（先问后弹卡）**
-   - 内置常驻插件规则（`rules/AGENTS.md`）与协作 Skill（`skills/codex-delegate/SKILL.md`），即便对话中未主动提及 Codex，Antigravity 也会在 5 类关键工程节点结束时用**一句话主动询问**（经用户确认后才弹出审批卡，绝不私自扣额度）：
-     1. **审计改完后闭合复审（档位 1）**：照 Codex 意见改完代码并跑绿测试后，询问是否复用同目录 `thread_id` 做二轮只读复审；
-     2. **首轮大改动代码审计（档位 2）**：完成较大逻辑改动（累计 ≥ 60 行、≥ 3 个逻辑文件且 ≥ 25 行，或跨文件涉及安全权限/核心公式/状态机/同步逻辑）后，询问是否做首轮只读审计；
-     3. **大架构 / 高风险开工前**：新建插件/服务或调整核心架构、安全边界前，提议先做只读红队评审；
-     4. **连修 2 轮卡壳**：同一 Bug、单测失败或形式化证明连续两轮未解，提议打包现场交给 Codex 会诊；
-     5. **大块独立实现**：边界清晰、代码量大的独立模块，提议委托 Codex 实现。
+3. **四引擎 × 七档智能路由与一键微调（Codex + Official Claude CLI + Google Claude / Gemini）**
+   - 支持在统一审批卡与监控台中调度 4 大引擎，未安装可选 CLI 时自动优雅降级：
+     - **OpenAI Codex（`codex`，ChatGPT Pro）**：`gpt-6.2-astra` / `gpt-6.2-sol`，支持 `low`–`ultra`、沙箱（`read-only` / `workspace-write`）与可选 `⚡ Fast Mode`；
+     - **官方 Claude Code CLI（`claude_cli`，Claude Pro/Max）**：`claude-fable-5-2` / `claude-opus-5-5` / `claude-sonnet-5-5`，启用 OS 级沙箱只读/可写隔离并剥离外部 API Key 防误计费；
+     - **Google 订阅 Claude（`claude_agy`，via `agy`）**：`claude-opus-5-5` / `claude-sonnet-5-5` 兜底池，独立 429 熔断；
+     - **Google 订阅 Gemini（`gemini_agy`，via `agy`，Phase 1 严锁 `read-only`）**：`gemini-4-carbon` / `gemini-4-hydrogen` / `gemini-4-neon`，消耗富余 Google `Gemini Models` 池承接深度只读诊断与符合跨家族原则的外部代码审查；内置动态时间滑坡周底线（`10% + 25% × 距重置剩余比例`）、5h ≥ 25% 准入、独立线程运行中 5h < 15% 急停熔断与单并发上限，保护主对话 Neon 不受影响。
+   - **跨家族防自审与人工复核兜底**：审查档自动记录 `authored_by` 家族集合（漏传时保守默认含 `gemini`），审批切引擎时二次拦截同族自审；无可用独立异族引擎时直接渲染无确认按钮的提示条并拒绝建卡。
+4. **0-Token 四路订阅额度 + 分账 Token / 缓存统计**
+   - 四套额度完全独立监控与缓存：Codex 毫秒级读本地 rollout 元数据并支持 `codex app-server` 校准；官方 Claude CLI 被动解析事件窗 + `claude auth status` 校准；`agy usage --json` 单次调用同时更新 `Gemini Models` 与 `Claude and GPT models` 双池并保持 429 熔断完全隔离。
+5. **非阻塞 ✓ / ✕ 派单建议条 + 双档 Stop Hook 防遗漏守卫（先问后弹卡）**
+   - 内置常驻插件规则（`rules/AGENTS.md`）与协作 Skill（`skills/codex-delegate/SKILL.md`），支持 `offer_dispatch_prompt` 零扣费非阻塞确认条；即便对话中未主动提及外部引擎，Antigravity 也会在关键工程节点结束时主动询问（确认后才弹出审批卡，绝不私自扣额度）：
+     1. **审计改完后闭合复审（`closure_reaudit`）**：照审计意见改完代码并跑绿测试后，询问是否复用同目录 `thread_id` 做二轮只读复审；
+     2. **首轮大改动代码审计（`routine_audit`）**：完成较大逻辑改动（累计 ≥ 60 行、≥ 3 个逻辑文件且 ≥ 25 行，或跨文件涉及安全权限/核心公式/状态机/同步逻辑）后，询问是否做首轮只读审计；
+     3. **高风险开工前评审 / 深度只读诊断（`critical_review` / `carbon_deep_dive`）**：重大架构/安全边界调整前先审，或连修 2 轮卡壳 / 广度跨多文件排障时隔离会诊；
+     4. **大块独立实现 / 跨文件重构（`heavy_impl` / `fullstack_refactor`）**：边界清晰、代码量大的独立模块委托外部专家实现。
    - 配套零依赖 Stop Hook（`hooks.json` + `bin/reaudit_stop_hook.py`）对档位 1 / 档位 2 提供硬兜底防遗漏，并内置防打扰刹车（复审 0 阻塞即收官、首轮大改动每对话最多问一次、用户说跳过即停、纯问答/文档/纯 CSS 样式与机械小改不触发）。
 6. **架构级安全与隐私隔离**
-   - **防模型越权**：模型仅可见 4 个只读/提单工具（`open_codex_monitor`、`propose_codex_dispatch`、`get_codex_dispatch_result`、`list_codex_dispatches`）；全部 10 个审批、取消、偏好设置工具锁死 `visibility: ["app"]`，对模型完全不可见。
-   - **严格沙箱白名单**：仅允许 `read-only` 与 `workspace-write`，拒绝 `danger-full-access`。
-   - **隔离个人对话**：仅索引 `~/.codex/gemini-bridge-logs/` 下的 Gemini 派单记录，不会展示你的个人 Codex 聊天记录。
-   - **零外链单文件前端**：前端已预编译为单个零外链文件 `ui/app.html`（~510 KB），使用期无需安装 Node.js。
+   - **防模型越权**：模型仅可见只读查询与提单工具（`open_codex_monitor`、`recommend_dispatch_route`、`offer_dispatch_prompt`、`propose_codex_dispatch`、`get_codex_dispatch_result`、`list_codex_dispatches`）；全部审批、取消、偏好设置与升级工具锁死 `visibility: ["app"]`，对模型完全不可见。
+   - **严格沙箱白名单**：仅允许 `read-only` 与 `workspace-write`，拒绝 `danger-full-access`；内置实时事件流违规工具熔断器与子会话 `CODEX_MONITOR_CHILD=1` 防递归刹车。
+   - **隔离个人对话**：仅索引 `~/.codex/gemini-bridge-logs/` 下的派单记录，不会展示个人聊天记录。
+   - **零外链单文件前端**：前端已预编译为单个零外链文件 `ui/app.html`（~539 KB），使用期无需安装 Node.js。
 
 ---
 
@@ -183,7 +186,7 @@ codex-monitor/
 ```bash
 # 运行完整自动化测试（需要 .venv 和 Node.js）
 ./setup.sh --local
-.venv/bin/python3 -m unittest discover -s tests -v
+.venv/bin/python3 -m unittest tests/test_codex_monitor.py -v
 
 # 修改前端 ui-src/ 后重新编译单文件 ui/app.html（需要 Node.js 20+）
 cd ui-src

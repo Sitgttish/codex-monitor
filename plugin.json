@@ -1,8 +1,8 @@
 {
   "name": "codex-monitor",
   "displayName": "Codex Monitor",
-  "description": "Real-time dual-engine Antigravity × Codex & Claude (via agy CLI) monitor, quota-aware 4-tier auto-routing, non-blocking ✓/✕ dispatch offer bar, and single-card cross-engine approval panel.",
-  "version": "2.3.1",
+  "description": "Real-time 4-engine Antigravity × Codex, Official Claude Code CLI, Google Claude (agy), & Google Gemini (Carbon/Hydrogen/Neon) monitor, 7-tier cross-family auto-routing, non-blocking ✓/✕ dispatch offer bar, and single-card approval panel.",
+  "version": "2.5.0",
   "author": {
     "name": "Jianyu Ren",
     "url": "https://github.com/Sitgttish"
